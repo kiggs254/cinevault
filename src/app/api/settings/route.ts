@@ -183,8 +183,13 @@ export async function POST(req: Request) {
       }
       case "rescan": {
         if (!cfg.jellyfin.url || !cfg.jellyfin.apiKey) throw new Error("Jellyfin URL + API key required");
-        await triggerLibraryScan(cfg.jellyfin);
-        return NextResponse.json({ ok: true, message: "Jellyfin library scan triggered" });
+        const scan = await triggerLibraryScan(cfg.jellyfin);
+        return NextResponse.json({
+          ok: true,
+          message: scan.started
+            ? "Jellyfin library scan started"
+            : `A Jellyfin scan is already running${scan.progress != null ? ` (${scan.progress}%)` : ""} — left it going rather than restarting it`,
+        });
       }
       case "jellyfinLink": {
         if (!cfg.jellyfin.url || !cfg.jellyfin.apiKey) throw new Error("Jellyfin URL + API key required");

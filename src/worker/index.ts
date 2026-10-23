@@ -33,7 +33,7 @@ import {
   recordDownloadFailure,
 } from "../lib/service/downloads";
 import { makeS3, uploadContent, uploadStream, classifyUploadName, selectOneFilePerEpisode } from "../lib/storage/s3";
-import { triggerLibraryScan } from "../lib/jellyfin/admin";
+import { notifyMediaChanged } from "../lib/jellyfin/admin";
 import {
   fetchSubtitlesForDownload,
   subtitleCooldownMs,
@@ -548,17 +548,6 @@ async function streamTorboxToS3(
   return { keys, bytes: total, primaryKey };
 }
 
-// Nudge Jellyfin to scan after a completion, at most once a minute (a burst of
-// finished episodes coalesces into one scan; a scan already running is a no-op).
-let lastJellyfinScan = 0;
-async function pokeJellyfinScan(cfg: ResolvedConfig): Promise<void> {
-  if (!cfg.jellyfin.url || !cfg.jellyfin.apiKey) return;
-  const now = Date.now();
-  if (now - lastJellyfinScan < 60_000) return;
-  lastJellyfinScan = now;
-  await triggerLibraryScan(cfg.jellyfin).catch(() => {});
-}
-
 async function processDownload(id: string): Promise<void> {
   const dl = await prisma.download.findUnique({ where: { id } });
   if (!dl) return;
@@ -699,7 +688,8 @@ async function processDownload(id: string): Promise<void> {
     },
   });
   await publishProgress({ type: "status", downloadId: id, status: "COMPLETED", progress: 100 });
-  void pokeJellyfinScan(cfg); // index the new file in Jellyfin promptly
+  // Index just the new files in Jellyfin (Jellyfin batches these itself).
+  void notifyMediaChanged(cfg.jellyfin, keys, cfg.s3.basePrefix).catch(() => {});
   // Subtitles run on the grab pool so they never hold a transfer slot. One fetch
   // covers every member riding on this same S3 object. With automatic fetching
   // switched off, subtitles only ever arrive when someone asks for them.
@@ -937,9 +927,9 @@ const grabWorker = new Worker<DownloadJobData>(
     if (job.name === "subtitle-fetch" && job.data.downloadId) {
       try {
         const r = await fetchSubtitlesForDownload(job.data.downloadId);
-        if (r.added || r.adopted) {
+        if (r.touched.length) {
           const cfg = await getConfig();
-          await triggerLibraryScan(cfg.jellyfin).catch(() => {});
+          await notifyMediaChanged(cfg.jellyfin, r.touched, cfg.s3.basePrefix).catch(() => {});
         }
         // Every provider was out of quota, so nothing was actually tried. Come
         // back once it resets — with the automatic sweep switched off, nothing

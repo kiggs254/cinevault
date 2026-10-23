@@ -18,7 +18,7 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "../db";
 import { getConfig, type ResolvedConfig } from "../config";
 import { makeS3, listObjects, putObject, renameObject, isVideoKey } from "../storage/s3";
-import { triggerLibraryScan } from "../jellyfin/admin";
+import { notifyMediaChanged } from "../jellyfin/admin";
 import { enqueueSubtitleFetch } from "../queue";
 import { logActivity } from "../activity";
 import {
@@ -105,6 +105,8 @@ export interface SubtitleFetchResult {
    * would say nothing about whether a subtitle exists.
    */
   deferred: boolean;
+  /** Video keys that gained a sidecar — what Jellyfin has to re-read. */
+  touched: string[];
 }
 
 const EMPTY: SubtitleFetchResult = {
@@ -113,6 +115,7 @@ const EMPTY: SubtitleFetchResult = {
   covered: [],
   complete: true,
   deferred: false,
+  touched: [],
 };
 
 /**
@@ -153,6 +156,7 @@ export async function fetchSubtitlesForDownload(
 
   const newKeys: string[] = [];
   const renamed: { from: string; to: string }[] = [];
+  const touched = new Set<string>();
   let added = 0;
   let adopted = 0;
   let deferred = false;
@@ -187,6 +191,7 @@ export async function fetchSubtitlesForDownload(
           existing.delete(claim);
           existing.add(to);
           renamed.push({ from: claim, to });
+          touched.add(target.videoKey);
           adopted++;
           coverage.set(lang, (coverage.get(lang) ?? 0) + 1);
           continue;
@@ -240,6 +245,7 @@ export async function fetchSubtitlesForDownload(
         index.add(target.folder, key);
         existing.add(key);
         newKeys.push(key);
+        touched.add(target.videoKey);
         added++;
         coverage.set(lang, (coverage.get(lang) ?? 0) + 1);
       } catch (e) {
@@ -267,7 +273,7 @@ export async function fetchSubtitlesForDownload(
       title: row.title,
     });
   }
-  return { added, adopted, covered, complete, deferred };
+  return { added, adopted, covered, complete, deferred, touched: [...touched] };
 }
 
 /**
@@ -385,6 +391,7 @@ export async function sweepSubtitles(opts?: { manual?: boolean }): Promise<{
   let adopted = 0;
   let processed = 0;
   let deferred = 0;
+  const touched: string[] = [];
   for (const r of batch) {
     // Every provider out of quota → stop. The titles left are untouched, not
     // marked as having no subtitles, so the next window retries them for real.
@@ -397,6 +404,7 @@ export async function sweepSubtitles(opts?: { manual?: boolean }): Promise<{
       const res = await fetchSubtitlesForDownload(r.id, { cfg, providers, index });
       added += res.added;
       adopted += res.adopted;
+      touched.push(...res.touched);
       if (res.deferred && !res.complete) {
         deferred += 1;
         processed -= 1;
@@ -414,7 +422,7 @@ export async function sweepSubtitles(opts?: { manual?: boolean }): Promise<{
     }
   }
 
-  if (added || adopted) await triggerLibraryScan(cfg.jellyfin).catch(() => {});
+  await notifyMediaChanged(cfg.jellyfin, touched, cfg.s3.basePrefix).catch(() => {});
   const remaining = Math.max(0, due.length - batch.length) + deferred;
 
   // Say out loud when a provider's daily cap is what stopped us — otherwise a

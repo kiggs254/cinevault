@@ -213,10 +213,80 @@ function pathOf(url: unknown): string {
   }
 }
 
-/** Kick off a Jellyfin library scan so newly-uploaded files are indexed now
- *  (rclone mounts don't reliably fire real-time monitoring). Best-effort. */
-export async function triggerLibraryScan(cfg: JellyfinConfig): Promise<void> {
+/**
+ * Full rescan of every library — for the admin's "Rescan" button; anything
+ * automatic goes through notifyMediaChanged. Jellyfin CANCELS a scan that's
+ * already running and starts again from the top, so while one is in progress
+ * this leaves it alone and reports how far along it is instead.
+ */
+export async function triggerLibraryScan(
+  cfg: JellyfinConfig,
+): Promise<{ started: boolean; progress?: number }> {
+  const tasks = await jfetch(cfg, "GET", "/ScheduledTasks?isHidden=false");
+  const scan = Array.isArray(tasks.data) ? tasks.data.find((t: any) => t?.Key === "RefreshLibrary") : null;
+  if (scan && scan.State !== "Idle") {
+    const pct = Number(scan.CurrentProgressPercentage);
+    return { started: false, progress: Number.isFinite(pct) ? Math.round(pct) : undefined };
+  }
   await jfetch(cfg, "POST", "/Library/Refresh");
+  return { started: true };
+}
+
+const LOCATIONS_TTL = 10 * 60_000;
+let locationCache: { at: number; byName: Map<string, string> } | null = null;
+
+/** Library folder name → the path Jellyfin reads it from ("Movies" → "/media/Movies"). */
+async function libraryLocations(cfg: JellyfinConfig): Promise<Map<string, string>> {
+  if (locationCache && Date.now() - locationCache.at < LOCATIONS_TTL) return locationCache.byName;
+  const byName = new Map<string, string>();
+  const r = await jfetch(cfg, "GET", "/Library/VirtualFolders");
+  if (!r.ok || !Array.isArray(r.data)) return byName;
+  for (const folder of r.data) {
+    for (const loc of folder?.Locations ?? []) {
+      if (typeof loc !== "string") continue;
+      const root = loc.replace(/\/+$/, "");
+      const name = root.slice(root.lastIndexOf("/") + 1);
+      if (name) byName.set(name, root);
+    }
+  }
+  locationCache = { at: Date.now(), byName };
+  return byName;
+}
+
+/**
+ * Tell Jellyfin exactly which stored objects changed, instead of rescanning
+ * everything. Each S3 key is mapped onto the library folder Jellyfin reads it
+ * from ("<base>/TV/Show/…" → the library location named "TV"). Jellyfin waits
+ * its LibraryMonitorDelay (60s by default, longer than the rclone mount's
+ * 1-minute directory cache, so the new file is visible by then), batches
+ * whatever else arrives meanwhile, then refreshes only the nearest item it
+ * already knows: the episode, its season, the show, or for a brand-new title
+ * the whole Movies/TV folder. A scan in progress is left alone.
+ * Falls back to a full scan when a key doesn't belong to any library.
+ */
+export async function notifyMediaChanged(
+  cfg: JellyfinConfig,
+  keys: string[],
+  basePrefix: string,
+): Promise<void> {
+  if (!keys.length || !cfg.url || !cfg.apiKey) return;
+  const locations = await libraryLocations(cfg);
+  const base = basePrefix.replace(/^\/+|\/+$/g, "");
+  const paths = new Set<string>();
+  for (const key of keys) {
+    const rel = base && key.startsWith(`${base}/`) ? key.slice(base.length + 1) : key;
+    const slash = rel.indexOf("/");
+    const root = slash > 0 ? locations.get(rel.slice(0, slash)) : undefined;
+    if (!root) {
+      await triggerLibraryScan(cfg);
+      return;
+    }
+    paths.add(root + rel.slice(slash));
+  }
+  const r = await jfetch(cfg, "POST", "/Library/Media/Updated", {
+    Updates: [...paths].map((Path) => ({ Path, UpdateType: "Modified" })),
+  });
+  if (!r.ok) await triggerLibraryScan(cfg);
 }
 
 /** Trigger the "Refresh Guide" scheduled task so new channels/EPG show up now. */

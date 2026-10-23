@@ -13,7 +13,7 @@ import {
 } from "../scoring/scorer";
 import { getSeasonEpisodes, getTvDetails, getTitle, type TmdbEpisode } from "../metadata/tmdb";
 import { makeS3, deleteObject, renameObject, headObjectSize, classifyStoredFile } from "../storage/s3";
-import { triggerLibraryScan } from "../jellyfin/admin";
+import { notifyMediaChanged } from "../jellyfin/admin";
 import { notifyActivity } from "../telegram/client";
 import { Prisma, type Download } from "@prisma/client";
 import { enqueueDownload, enqueueEpisodeGrab } from "../queue";
@@ -946,7 +946,8 @@ export async function removeDownload(id: string): Promise<void> {
  *  - renames a genuine video hiding behind a bogus extension (e.g. ".exe") to
  *    ".mkv" so Jellyfin indexes it;
  *  - repoints each row's primary key to its largest surviving file.
- * Then pokes a Jellyfin scan so phantom items disappear and real ones appear.
+ * Then tells Jellyfin which files changed so phantom items disappear and real
+ * ones appear.
  */
 export async function repairMislabeledMedia(): Promise<{ fixed: number; removed: number }> {
   const cfg = await getConfig();
@@ -958,6 +959,7 @@ export async function repairMislabeledMedia(): Promise<{ fixed: number; removed:
   const s3 = makeS3(cfg.s3);
   let fixed = 0;
   let removed = 0;
+  const touched: string[] = [];
   for (const r of rows) {
     if (!r.s3Key) continue;
     const bucket = r.s3Bucket ?? cfg.s3.bucket;
@@ -984,6 +986,7 @@ export async function repairMislabeledMedia(): Promise<{ fixed: number; removed:
       const verdict = classifyStoredFile(k.split("/").pop() ?? "", size);
       if (verdict === "delete") {
         await deleteObject(s3, bucket, k).catch(() => {});
+        touched.push(k);
         removed++;
         changed = true;
       } else if (verdict === "keep") {
@@ -995,6 +998,7 @@ export async function repairMislabeledMedia(): Promise<{ fixed: number; removed:
         const to = parts.join("/");
         try {
           await renameObject(s3, bucket, k, to);
+          touched.push(k, to);
           keep.push(to);
           if (size > bestSize) [bestSize, primary] = [size, to];
           fixed++;
@@ -1014,7 +1018,7 @@ export async function repairMislabeledMedia(): Promise<{ fixed: number; removed:
       },
     });
   }
-  if (fixed || removed) await triggerLibraryScan(cfg.jellyfin).catch(() => {});
+  await notifyMediaChanged(cfg.jellyfin, touched, cfg.s3.basePrefix).catch(() => {});
   return { fixed, removed };
 }
 
