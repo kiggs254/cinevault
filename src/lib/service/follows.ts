@@ -357,8 +357,10 @@ export async function backfillIncompleteSeasons(): Promise<{ checked: number; gr
       const present = new Set<number>();
       for (const en of await listObjects(s3, cfg.s3.bucket, prefix)) {
         if (en.isFolder) continue;
+        // Only this season's episodes count: a misfiled S01E05 in the Season 02
+        // folder must not make S02E05 look present.
         const m = EP_RE.exec(en.key.split("/").pop() ?? "");
-        if (m) {
+        if (m && Number(m[1]) === season) {
           present.add(Number(m[2]));
           if (m[3]) present.add(Number(m[3]));
         }
