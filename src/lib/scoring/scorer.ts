@@ -10,6 +10,8 @@ const TRUSTED_GROUPS = new Set([
 ]);
 
 const CAM_MARKERS = /\b(cam|camrip|hdcam|ts|telesync|hdts|tc|telecine|hq[-.\s]?cam|dvdscr|scr)\b/i;
+/** Sub-SD encodes ("360p", or a group named after it like "threesixtyp"). */
+const LOW_RES = /\b(144|240|360)p\b|threesixtyp/i;
 
 /** Parse quality/source metadata out of a release name. */
 export function parseRelease(title: string): ParsedRelease {
@@ -45,6 +47,7 @@ export function parseRelease(title: string): ParsedRelease {
 
   const hdr = /\b(hdr10?\+?|dolby[-.\s]?vision|dovi|dv)\b/.test(t);
   const isCam = CAM_MARKERS.test(t);
+  const isLowRes = !resolution && LOW_RES.test(t);
   const isRepack = /\b(repack|proper)\b/.test(t);
   const seasonPack =
     /\bs\d{1,2}\b(?!\s*e\d)/i.test(title) ||
@@ -53,7 +56,7 @@ export function parseRelease(title: string): ParsedRelease {
   const groupMatch = title.match(/-([A-Za-z0-9]+)$/);
   const group = groupMatch ? groupMatch[1].toUpperCase() : undefined;
 
-  return { resolution, source, codec, audio, hdr, group, isCam, isRepack, seasonPack };
+  return { resolution, source, codec, audio, hdr, group, isCam, isLowRes, isRepack, seasonPack };
 }
 
 // --- Season / episode classification --------------------------------------
@@ -91,6 +94,11 @@ export function seasonNumbersIn(title: string): number[] {
   // Bare "SNN" not followed by an episode number.
   for (const m of title.matchAll(/\bs0*(\d{1,2})\b(?![\s._-]*e\d)/gi)) {
     found.add(Number(m[1]));
+  }
+  // A season followed by a list of bare numbers: "S01 2 3 4 5 6 7", "Season 1 2 3".
+  // Each number must end at a word boundary, so "S01 720p" or "S01 10bit" don't count.
+  for (const m of title.matchAll(/\bs(?:eason)?[\s._-]*0*\d{1,2}((?:[\s.,&+]+0*\d{1,2}\b(?![\s._-]*e\d))+)/gi)) {
+    for (const n of m[1].match(/\d{1,2}/g) ?? []) found.add(Number(n));
   }
   return [...found].filter((n) => n >= 1 && n <= 50);
 }
@@ -235,6 +243,10 @@ export function scoreResult(r: TorrentResult, prefs: ScorePrefs): ScoredResult {
     score -= 60;
     reasons.push(`CAM/TS quality (-60)`);
   }
+  if (parsed.isLowRes) {
+    score -= 60;
+    reasons.push(`below SD (-60)`);
+  }
   if (parsed.isRepack) {
     score += 4;
     reasons.push(`repack/proper (+4)`);
@@ -268,7 +280,8 @@ export function rankResults(results: TorrentResult[], prefs: ScorePrefs): Scored
 
 /**
  * Auto-pick for unattended/agent downloads: prefer 720p, then the SMALLEST file
- * among the well-seeded tier. Rejects CAMs and absurdly tiny (fake) releases.
+ * among the well-seeded tier. Rejects CAMs, sub-SD encodes (whose tiny size would
+ * otherwise win) and absurdly tiny (fake) releases.
  * This is the "720p, smallest file with the most seeders" policy.
  */
 export function pickAutoRelease(
@@ -281,6 +294,7 @@ export function pickAutoRelease(
   const usable = parsed.filter(
     (x) =>
       !x.p.isCam &&
+      !x.p.isLowRes &&
       x.r.size >= floor &&
       (x.r.seeders ?? 0) >= minSeeders &&
       (x.r.magnetUrl || x.r.downloadUrl),

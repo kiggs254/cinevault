@@ -32,7 +32,15 @@ import {
   retryFailed,
   recordDownloadFailure,
 } from "../lib/service/downloads";
-import { makeS3, uploadContent, uploadStream, classifyUploadName, selectOneFilePerEpisode } from "../lib/storage/s3";
+import {
+  makeS3,
+  uploadContent,
+  uploadStream,
+  classifyUploadName,
+  selectOneFilePerEpisode,
+  planTvUploads,
+  type TvTarget,
+} from "../lib/storage/s3";
 import { notifyMediaChanged } from "../lib/jellyfin/admin";
 import {
   fetchSubtitlesForDownload,
@@ -58,6 +66,7 @@ const POLL_MS = 2000;
 const REGISTER_TIMEOUT_MS = 90_000;
 const TORBOX_WAIT_MS = 20 * 60 * 1000; // max wait for TorBox to fetch an uncached torrent
 const TORBOX_POLL_MS = 5000;
+const TORBOX_FILE_ATTEMPTS = 4; // per file, each with a fresh download link
 const STALL_MS = 10 * 60 * 1000; // grace for a connected-but-slow torrent
 const DEAD_MS = 2 * 60 * 1000; // grace when qBittorrent reports no seeders at all
 const MISSING_MS = 60 * 1000; // grace before treating a vanished torrent as a stall
@@ -416,6 +425,7 @@ async function streamTorboxToS3(
     s3: ReturnType<typeof makeS3>;
     bucket: string;
     keyPrefix: string;
+    tv?: TvTarget;
     onProgress: (uploaded: number, total: number) => void;
   },
 ): Promise<{ keys: string[]; bytes: number; primaryKey: string } | null> {
@@ -501,7 +511,15 @@ async function streamTorboxToS3(
     );
   // One best file per episode (skip extras) so a multi-version pack can't create
   // duplicate episodes in Jellyfin.
-  const accepted = selectOneFilePerEpisode(candidates).map(({ item, name }) => ({ f: item, name }));
+  let accepted = selectOneFilePerEpisode(candidates).map(({ item, name }) => ({ f: item, name }));
+  if (dest.tv) {
+    const plan = planTvUploads(
+      accepted.map(({ f, name }) => ({ item: f, name, size: f.size || 0, path: f.name || f.short_name || "" })),
+      dest.tv,
+    );
+    for (const d of plan.dropped) console.log(`[torbox] skipped ${d.name}: ${d.reason}`);
+    accepted = plan.keep.map(({ item, name }) => ({ f: item, name }));
+  }
   if (accepted.length === 0) {
     await tb.remove(added.torrentId);
     return null; // nothing but junk — fall back to qBittorrent
@@ -512,12 +530,20 @@ async function streamTorboxToS3(
   let primaryKey = "";
   let primarySize = -1;
   for (const { f, name } of accepted) {
-    const link = await tb.requestDownloadLink(added.torrentId, f.id);
-    if (!link) continue;
     const key = `${prefix}/${name}`;
-    const res = await fetch(link);
-    if (!res.ok || !res.body) {
-      console.error(`[torbox] file fetch failed for ${name}: ${res.status}`);
+    // TorBox refuses a link now and then (400) when a pack is fetched file after
+    // file. A fresh link a little later works, so retry before giving up — a
+    // skipped file is an episode missing from the season.
+    let res: Response | null = null;
+    for (let attempt = 1; attempt <= TORBOX_FILE_ATTEMPTS; attempt++) {
+      const link = await tb.requestDownloadLink(added.torrentId, f.id);
+      res = link ? await fetch(link).catch(() => null) : null;
+      if (res?.ok && res.body) break;
+      await res?.body?.cancel().catch(() => {});
+      if (attempt < TORBOX_FILE_ATTEMPTS) await sleep(attempt * 10_000);
+    }
+    if (!res?.ok || !res.body) {
+      console.error(`[torbox] file fetch failed for ${name}: ${res?.status ?? "no link"} (gave up after ${TORBOX_FILE_ATTEMPTS} tries)`);
       continue;
     }
     const body = Readable.fromWeb(res.body as Parameters<typeof Readable.fromWeb>[0]);
@@ -578,6 +604,11 @@ async function processDownload(id: string): Promise<void> {
     episode: dl.episode,
   });
   const keyPrefix = [cfg.s3.basePrefix, organized.s3Prefix].filter(Boolean).join("/");
+  const tvSeason = organized.season ?? dl.season;
+  const tvTarget: TvTarget | undefined =
+    organized.kind === "TV" && tvSeason != null
+      ? { show: organized.cleanTitle, season: tvSeason, episode: organized.episode ?? dl.episode ?? null }
+      : undefined;
   const s3 = makeS3(cfg.s3);
   const emitUpload = throttle((uploadedBytes: number, total: number) => {
     const pct = total > 0 ? (uploadedBytes / total) * 100 : 0;
@@ -595,7 +626,7 @@ async function processDownload(id: string): Promise<void> {
       id,
       { magnet: dl.magnet, title: dl.title, season: dl.season, episode: dl.episode },
       cfg,
-      { s3, bucket: cfg.s3.bucket, keyPrefix, onProgress: emitUpload },
+      { s3, bucket: cfg.s3.bucket, keyPrefix, tv: tvTarget, onProgress: emitUpload },
     ).catch((e) => {
       console.error("[torbox]", (e as Error).message);
       return null;
@@ -653,6 +684,7 @@ async function processDownload(id: string): Promise<void> {
       bucket: cfg.s3.bucket,
       contentPath,
       keyPrefix,
+      tv: tvTarget,
       onProgress: emitUpload,
     });
   }

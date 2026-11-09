@@ -14,6 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
 import type { ResolvedConfig } from "../config";
+import { releaseTitleMatches } from "../scoring/scorer";
 
 export type S3Config = ResolvedConfig["s3"];
 
@@ -95,6 +96,8 @@ export async function uploadContent(opts: {
   bucket: string;
   contentPath: string;
   keyPrefix: string;
+  /** TV: drop other seasons/shows and give every episode an SxxEyy name. */
+  tv?: TvTarget;
   onProgress?: (uploadedBytes: number, totalBytes: number) => void;
 }): Promise<{ keys: string[]; bytes: number; primaryKey: string }> {
   const files = await collectFiles(opts.contentPath);
@@ -105,7 +108,15 @@ export async function uploadContent(opts: {
   const candidates = files
     .map((f) => ({ item: f, name: classifyUploadName(f.rel.split("/").pop() ?? "", f.size), size: f.size, path: f.rel }))
     .filter((x): x is { item: (typeof files)[number]; name: string; size: number; path: string } => x.name !== null);
-  const uploadable = selectOneFilePerEpisode(candidates).map(({ item, name }) => ({ f: item, name }));
+  let uploadable = selectOneFilePerEpisode(candidates).map(({ item, name }) => ({ f: item, name }));
+  if (opts.tv) {
+    const plan = planTvUploads(
+      uploadable.map(({ f, name }) => ({ item: f, name, size: f.size, path: f.rel })),
+      opts.tv,
+    );
+    for (const d of plan.dropped) console.log(`[upload] skipped ${d.name}: ${d.reason}`);
+    uploadable = plan.keep.map(({ item, name }) => ({ f: item, name }));
+  }
   const uploadTotal = uploadable.reduce((a, x) => a + x.f.size, 0);
 
   let doneBytes = 0;
@@ -116,7 +127,8 @@ export async function uploadContent(opts: {
   for (const { f, name } of uploadable) {
     const seg = f.rel.split("/");
     seg[seg.length - 1] = name;
-    const key = `${prefix}/${seg.join("/")}`;
+    // A TV season folder holds its episodes directly; other kinds keep the layout.
+    const key = opts.tv ? `${prefix}/${name}` : `${prefix}/${seg.join("/")}`;
     let fileLoaded = 0;
     const upload = new Upload({
       client: opts.s3,
@@ -396,6 +408,137 @@ export function selectOneFilePerEpisode<T>(
   }
   for (const f of best.values()) passthrough.push({ item: f.item, name: f.name });
   return passthrough;
+}
+
+/** What a TV download was asked for — the season folder its files land in. */
+export interface TvTarget {
+  show: string;
+  season: number;
+  /** Set for a single-episode download, null for a season pack. */
+  episode: number | null;
+}
+
+const SXE_RE = /s(\d{1,2})[\s._-]*e(\d{1,3})|\b(\d{1,2})x(\d{2,3})\b/i;
+/** "S05M01", "S07X01", "S03" — a season with no (standard) episode number. */
+const SEASON_ONLY_RE = /\bs(\d{1,2})(?!\d)/i;
+const PATH_SEASON_RE = /(?:^|\/)(?:season|series|s)[\s._-]*0*(\d{1,2})(?=\/|$|[\s._-])/i;
+/** "Episode 1 - Pilot", "Ep.01 Pilot". */
+const EPISODE_WORD_RE = /\b(?:episode|ep)[\s._-]*0*(\d{1,3})(?!\d)/i;
+/** "01 - Pilot", "1. Pilot", "01 Pilot" — a leading number followed by a title. */
+const LEADING_NUMBER_RE = /^0*(\d{1,3})(?:\s*[-.)]\s*|\s+)(?=[a-z])/i;
+/** The tail a renamed file keeps: video extension, or a subtitle's ".en.srt". */
+const NAME_SUFFIX_RE = /(?:\.[a-z]{2,3}(?:[._-](?:forced|sdh|cc|hi))?)?\.(?:srt|ass|ssa|sub|idx|vtt)$|\.[a-z0-9]{2,4}$/i;
+
+function fileNameSafe(s: string): string {
+  return s.replace(/[/\\:*?"<>|]+/g, "").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * TV only: decide which of a download's files are stored and under what name, so
+ * Jellyfin — and Cinevault's own missing-episode checks — always see SxxEyy.
+ *  - A file from another season, or another show, is dropped: a "Season 1"
+ *    request can come back as a whole-series pack, and a mislabelled torrent can
+ *    carry episodes of something else entirely.
+ *  - An episode named without SxxEyy ("Episode 1 - Pilot.mkv", "01 - Pilot.mkv")
+ *    is renamed "<Show> S01E01 - Pilot.mkv"; its subtitles get the same stem.
+ *  - In a season pack, a loose video with no episode number is an extra and is
+ *    dropped, like files under an Extras/ folder already are.
+ *  - In a single-episode download where no video is numbered, the largest one is
+ *    the episode; any other unnumbered video is dropped.
+ * Files are flattened into the season folder. Nothing here touches the bytes.
+ */
+export function planTvUploads<T>(
+  files: { item: T; name: string; size: number; path: string }[],
+  target: TvTarget,
+): { keep: { item: T; name: string }[]; dropped: { name: string; reason: string }[] } {
+  const show = fileNameSafe(target.show);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const parsed = files.map((f) => {
+    const sub = SUBTITLE_EXT.test(f.name);
+    const suffix = f.name.match(NAME_SUFFIX_RE)?.[0] ?? "";
+    const stem = f.name.slice(0, f.name.length - suffix.length);
+    const sxe = SXE_RE.exec(stem);
+    let season: number | null = null;
+    let episode: number | null = null;
+    let token: RegExpExecArray | null = null;
+    if (sxe) {
+      season = Number(sxe[1] ?? sxe[3]);
+      episode = Number(sxe[2] ?? sxe[4]);
+    } else {
+      const so = SEASON_ONLY_RE.exec(stem);
+      const dir = path.posix.dirname(f.path.replace(/\\/g, "/"));
+      const ps = PATH_SEASON_RE.exec(dir === "." ? "" : dir);
+      season = so ? Number(so[1]) : ps ? Number(ps[1]) : null;
+      token = EPISODE_WORD_RE.exec(stem) ?? LEADING_NUMBER_RE.exec(stem);
+      if (token) episode = Number(token[1]);
+    }
+    // Text before an SxxEyy names the show, when there is any.
+    const lead = sxe ? stem.slice(0, sxe.index).replace(/[\s._\-[(]+$/, "") : "";
+    const otherShow = /[a-z]{2}/i.test(lead) && !releaseTitleMatches(stem, target.show);
+    return { f, sub, suffix, stem, sxe: !!sxe, season, episode, token, otherShow };
+  });
+
+  // Only filter by show when the pack does contain ours — a release named in
+  // another language must not lose every file.
+  const hasOurShow = parsed.some((p) => p.sxe && !p.otherShow);
+  const numberedVideo = parsed.some(
+    (p) => !p.sub && p.episode != null && (p.season ?? target.season) === target.season,
+  );
+  // Single episode, nothing numbered: the biggest video is the episode.
+  const loneEpisode =
+    target.episode != null && !numberedVideo
+      ? parsed.filter((p) => !p.sub).sort((a, b) => b.f.size - a.f.size)[0]
+      : undefined;
+
+  const keep: { item: T; name: string }[] = [];
+  const dropped: { name: string; reason: string }[] = [];
+  const renamedStems = new Map<string, string>();
+  const used = new Set<string>();
+  const add = (item: T, name: string) => {
+    if (used.has(name.toLowerCase())) return;
+    used.add(name.toLowerCase());
+    keep.push({ item, name });
+  };
+
+  for (const p of parsed.filter((x) => !x.sub)) {
+    if (target.season > 0 && p.season != null && p.season !== target.season) {
+      dropped.push({ name: p.f.name, reason: `season ${p.season}, not ${target.season}` });
+      continue;
+    }
+    if (hasOurShow && p.otherShow) {
+      dropped.push({ name: p.f.name, reason: `not ${target.show}` });
+      continue;
+    }
+    let episode = p.episode;
+    if (episode == null && p === loneEpisode) episode = target.episode;
+    if (episode == null) {
+      if (numberedVideo || target.episode != null) {
+        dropped.push({ name: p.f.name, reason: "no episode number (extra)" });
+        continue;
+      }
+      add(p.f.item, p.f.name); // nothing in this pack is numbered — keep as is
+      continue;
+    }
+    if (p.sxe) {
+      add(p.f.item, p.f.name);
+      continue;
+    }
+    const rest = (p.token ? p.stem.replace(p.token[0], " ") : "")
+      .replace(/^[\s._-]+|[\s._-]+$/g, "")
+      .replace(/\s{2,}/g, " ");
+    const stem = `${show} S${pad(target.season)}E${pad(episode)}${rest ? ` - ${fileNameSafe(rest)}` : ""}`;
+    renamedStems.set(p.stem, stem);
+    add(p.f.item, `${stem}${p.suffix}`);
+  }
+
+  for (const p of parsed.filter((x) => x.sub)) {
+    if (target.season > 0 && p.season != null && p.season !== target.season) continue;
+    if (hasOurShow && p.otherShow) continue;
+    // A subtitle follows its video's new name; ".en.srt" etc. stays.
+    const match = [...renamedStems.keys()].find((s) => p.f.name.startsWith(s));
+    add(p.f.item, match ? `${renamedStems.get(match)}${p.f.name.slice(match.length)}` : p.f.name);
+  }
+  return { keep, dropped };
 }
 
 /**

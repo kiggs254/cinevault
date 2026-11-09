@@ -109,6 +109,8 @@ export interface ParsedRelease {
   hdr?: boolean;
   group?: string;
   isCam: boolean;
+  /** Below SD (360p and lower) — never worth storing. */
+  isLowRes: boolean;
   isRepack: boolean;
   seasonPack: boolean;
 }
