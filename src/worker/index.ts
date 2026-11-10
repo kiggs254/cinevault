@@ -554,12 +554,10 @@ async function streamTorboxToS3(
         info = null;
         break;
       }
-      await publishProgress({
-        type: "progress",
-        downloadId: id,
-        status: "DOWNLOADING",
-        progress: Math.min(99, Math.round((info?.progress ?? 0) * 100)),
-      });
+      const pct = Math.min(99, Math.round((info?.progress ?? 0) * 100));
+      // Also a heartbeat: retry-failed treats a 0% row untouched for 20 min as dead.
+      await prisma.download.update({ where: { id }, data: { progress: pct } }).catch(() => {});
+      await publishProgress({ type: "progress", downloadId: id, status: "DOWNLOADING", progress: pct });
       await sleep(TORBOX_POLL_MS);
     }
     if (!info || !(info.download_finished || info.download_present) || !info.files.length) {
@@ -741,14 +739,17 @@ async function admitToDisk(id: string, qb: QbClient, dir: string, needBytes: num
     if (!told) {
       told = true;
       console.log(`[disk] ${title} waiting for space: ${gb(room.free)} GB free, ${gb(room.pending)} GB pending, needs ${gb(needBytes)} GB`);
-      await publishProgress({
-        type: "status",
-        downloadId: id,
-        status: "DOWNLOADING",
-        progress: 0,
-        message: "Waiting for disk space on the server",
-      });
     }
+    // Keep the row fresh, or retry-failed takes a 0% row untouched for 20 min as
+    // a dead source and swaps it out from under this wait.
+    await prisma.download.update({ where: { id }, data: { status: "DOWNLOADING", progress: 0 } }).catch(() => {});
+    await publishProgress({
+      type: "status",
+      downloadId: id,
+      status: "DOWNLOADING",
+      progress: 0,
+      message: `Waiting for disk space on the server (${gb(room.free)} GB free)`,
+    });
     await sleep(DISK_POLL_MS);
   }
 }
