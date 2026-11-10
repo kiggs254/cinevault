@@ -305,28 +305,6 @@ export const isVideoKey = (name: string) => VIDEO_EXT.test(name);
 /** True when this key/filename is a subtitle sidecar. */
 export const isSubtitleKey = (name: string) => SUBTITLE_EXT.test(name);
 
-/**
- * The subtitle sidecars belonging to one video, out of a download's key list.
- * Jellyfin pairs by filename, so a sidecar is "<video basename>.<extra>.<ext>" in
- * the same folder — e.g. "Dune (2021).en.srt" next to "Dune (2021).mkv".
- */
-export function sidecarKeysFor(videoKey: string, allKeys: string[]): string[] {
-  const stem = videoKey.replace(/\.[^./]+$/, "");
-  return allKeys.filter((k) => k !== videoKey && isSubtitleKey(k) && k.startsWith(`${stem}.`));
-}
-
-/** Delete a video object together with any subtitle sidecars recorded for it. */
-export async function deleteWithSidecars(
-  s3: S3Client,
-  bucket: string,
-  videoKey: string,
-  allKeys: string[],
-): Promise<void> {
-  for (const k of [videoKey, ...sidecarKeysFor(videoKey, allKeys)]) {
-    await deleteObject(s3, bucket, k).catch(() => {});
-  }
-}
-
 /** Coerce a bogus/executable/missing extension to ".mkv" (leaves media as-is). */
 export function mediaSafeName(name: string): string {
   const trimmed = name.trim();

@@ -2,7 +2,7 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "../db";
 import { getConfig } from "../config";
 import { jellyfinReady, getWatchedEpisodes, getPlayedTitles } from "../jellyfin/client";
-import { makeS3, deleteWithSidecars } from "../storage/s3";
+import { makeS3, deleteObject } from "../storage/s3";
 import { notify } from "../telegram/client";
 
 /**
@@ -99,6 +99,47 @@ function recordedKeys(row: { s3Key: string | null; metadata: unknown }): string[
 }
 
 /**
+ * Which live rows (not freed by retention) hold each S3 key, from every key they
+ * recorded. A pack row records all of its episodes, so going by the primary
+ * `s3Key` alone deleted one episode and left the rest of the pack behind,
+ * untracked: 264 GB of it by 2026-11-10.
+ */
+async function liveHolders(): Promise<Map<string, Set<string>>> {
+  const rows = await prisma.download.findMany({
+    where: { s3DeletedAt: null },
+    select: { id: true, s3Key: true, metadata: true },
+  });
+  const holders = new Map<string, Set<string>>();
+  for (const r of rows) {
+    for (const k of new Set([...recordedKeys(r), ...(r.s3Key ? [r.s3Key] : [])])) {
+      (holders.get(k) ?? holders.set(k, new Set()).get(k)!).add(r.id);
+    }
+  }
+  return holders;
+}
+
+/**
+ * Free the files of rows that are leaving: every key they recorded (videos and
+ * subtitle sidecars) that no other live row still holds. Drops the rows from
+ * `holders` so later frees in the same sweep see them gone.
+ */
+async function freeRowFiles(
+  s3: ReturnType<typeof makeS3>,
+  bucket: string,
+  rows: { id: string; s3Key: string | null; metadata: unknown }[],
+  holders: Map<string, Set<string>>,
+): Promise<void> {
+  const leaving = new Set(rows.map((r) => r.id));
+  const keys = new Set(rows.flatMap((r) => [...recordedKeys(r), ...(r.s3Key ? [r.s3Key] : [])]));
+  for (const k of keys) {
+    const h = holders.get(k);
+    const others = h ? [...h].filter((id) => !leaving.has(id)) : [];
+    if (others.length === 0) await deleteObject(s3, bucket, k).catch(() => {});
+    if (h) for (const id of leaving) h.delete(id);
+  }
+}
+
+/**
  * Storage lifecycle sweep (daily). Two independent reclaimers:
  *  1. Idle purge (`autoDeleteIdle`, default on, `idleDays` default 60): free titles
  *     NOBODY has watched within `idleDays` of being added — movies/episodes via
@@ -120,6 +161,7 @@ export async function runRetention(): Promise<{ deleted: number }> {
   const bucket = cfg.s3.bucket;
   const s3 = makeS3(cfg.s3);
   const signals = await watchedSignals(cfg);
+  const holders = await liveHolders();
   let deleted = 0;
   let freed = 0;
 
@@ -143,10 +185,9 @@ export async function runRetention(): Promise<{ deleted: number }> {
           if (r.kind === "MOVIE" && signals.movies.has(r.tmdbId)) continue;
           if (r.kind === "TV" && r.season != null && signals.seasons.has(`${r.tmdbId}:${r.season}`)) continue;
         }
-        // Reference-counted: free the object only when this is the last holder.
-        const others = await prisma.download.count({ where: { s3Key: r.s3Key, s3DeletedAt: null, id: { not: r.id } } });
-        // Subtitle sidecars live and die with their video file.
-        if (others === 0) await deleteWithSidecars(s3, bucket, r.s3Key, recordedKeys(r));
+        // Every file the row recorded (a pack's whole season, plus subtitles),
+        // each kept while another member's row still holds it.
+        await freeRowFiles(s3, bucket, [r], holders);
         await prisma.download.update({ where: { id: r.id }, data: { s3DeletedAt: new Date() } });
         deleted++;
       } catch (e) {
@@ -161,11 +202,12 @@ export async function runRetention(): Promise<{ deleted: number }> {
     const target = cap * 0.9; // free down to 90% so we don't evict on every tick
     const rows = await prisma.download.findMany({
       where: { status: "COMPLETED", s3Key: { not: null }, s3DeletedAt: null },
-      select: { s3Key: true, sizeBytes: true, watchedAt: true, completedAt: true, createdAt: true, tmdbId: true, kind: true, season: true, metadata: true },
+      select: { id: true, s3Key: true, sizeBytes: true, watchedAt: true, completedAt: true, createdAt: true, tmdbId: true, kind: true, season: true, metadata: true },
     });
     interface FileInfo {
       key: string; size: number; watched: boolean; lastTouch: number;
-      tmdbId: number | null; kind: string; season: number | null; keys: string[];
+      tmdbId: number | null; kind: string; season: number | null;
+      rows: { id: string; s3Key: string | null; metadata: unknown }[];
     }
     const files = new Map<string, FileInfo>();
     for (const r of rows) {
@@ -173,11 +215,11 @@ export async function runRetention(): Promise<{ deleted: number }> {
       const touch = Math.max(r.completedAt?.getTime() ?? 0, r.watchedAt?.getTime() ?? 0, r.createdAt.getTime());
       const f = files.get(key);
       if (!f) {
-        files.set(key, { key, size: Number(r.sizeBytes), watched: r.watchedAt != null, lastTouch: touch, tmdbId: r.tmdbId, kind: r.kind, season: r.season, keys: recordedKeys(r) });
+        files.set(key, { key, size: Number(r.sizeBytes), watched: r.watchedAt != null, lastTouch: touch, tmdbId: r.tmdbId, kind: r.kind, season: r.season, rows: [r] });
       } else {
         f.watched = f.watched || r.watchedAt != null;
         f.lastTouch = Math.max(f.lastTouch, touch);
-        f.keys = Array.from(new Set([...f.keys, ...recordedKeys(r)]));
+        f.rows.push(r);
       }
     }
     let usage = 0;
@@ -193,12 +235,11 @@ export async function runRetention(): Promise<{ deleted: number }> {
       for (const f of evictable) {
         if (usage <= target) break;
         try {
-          const holders = await prisma.download.count({ where: { s3Key: f.key, s3DeletedAt: null } });
-          await deleteWithSidecars(s3, bucket, f.key, f.keys);
-          await prisma.download.updateMany({ where: { s3Key: f.key, s3DeletedAt: null }, data: { s3DeletedAt: new Date() } });
+          await freeRowFiles(s3, bucket, f.rows, holders);
+          await prisma.download.updateMany({ where: { id: { in: f.rows.map((r) => r.id) } }, data: { s3DeletedAt: new Date() } });
           usage -= f.size;
           freed += f.size;
-          deleted += holders;
+          deleted += f.rows.length;
         } catch (e) {
           console.error("[retention] evict failed:", f.key, (e as Error).message);
         }
