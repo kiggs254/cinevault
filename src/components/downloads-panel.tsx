@@ -42,7 +42,7 @@ function Detail({ label, value }: { label: string; value: ReactNode }) {
   );
 }
 
-function meta(s: DownloadStatus): { label: string; color: string } {
+function meta(s: DownloadStatus, progress = 0): { label: string; color: string } {
   switch (s) {
     case "QUEUED":
       return { label: "Queued", color: "var(--color-info)" };
@@ -51,7 +51,8 @@ function meta(s: DownloadStatus): { label: string; color: string } {
     case "DOWNLOADING":
       return { label: "Downloading", color: "var(--color-accent)" };
     case "UPLOADING":
-      return { label: "Uploading", color: "var(--color-accent)" };
+      // Downloaded and queued for one of the worker's few upload slots.
+      return { label: progress > 0 ? "Uploading" : "Waiting to upload", color: "var(--color-accent)" };
     case "COMPLETED":
       return { label: "Downloaded", color: "var(--color-success)" };
     case "FAILED":
@@ -79,7 +80,7 @@ export function DownloadRow({
   onRemove: (id: string) => void;
   onResource?: (id: string) => Promise<string> | void;
 }) {
-  const m = meta(d.status);
+  const m = meta(d.status, d.progress ?? 0);
   const active = isActive(d.status);
   const uploading = d.status === "UPLOADING";
 

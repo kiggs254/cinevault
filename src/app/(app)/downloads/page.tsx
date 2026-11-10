@@ -14,7 +14,7 @@ const ACTIVE: DownloadStatus[] = ["QUEUED", "SEARCHING", "DOWNLOADING", "UPLOADI
 const isActiveStatus = (s: DownloadStatus) => ACTIVE.includes(s);
 const pad = (n: number | null) => String(n ?? 0).padStart(2, "0");
 
-function statusMeta(s: DownloadStatus): { label: string; color: string } {
+function statusMeta(s: DownloadStatus, progress = 0): { label: string; color: string } {
   switch (s) {
     case "QUEUED":
       return { label: "Queued", color: "var(--color-info)" };
@@ -23,7 +23,8 @@ function statusMeta(s: DownloadStatus): { label: string; color: string } {
     case "DOWNLOADING":
       return { label: "Downloading", color: "var(--color-accent)" };
     case "UPLOADING":
-      return { label: "Uploading", color: "var(--color-accent)" };
+      // Downloaded and queued for one of the worker's few upload slots.
+      return { label: progress > 0 ? "Uploading" : "Waiting to upload", color: "var(--color-accent)" };
     case "COMPLETED":
       return { label: "Downloaded", color: "var(--color-success)" };
     case "FAILED":
@@ -95,7 +96,7 @@ function EpisodeRow({
   onRemove: (id: string) => void;
   onResource?: (id: string) => Promise<string> | void;
 }) {
-  const m = statusMeta(d.status);
+  const m = statusMeta(d.status, d.progress ?? 0);
   const active = isActiveStatus(d.status);
   const failed = d.status === "FAILED" || d.status === "CANCELLED";
   const canResource = d.status !== "COMPLETED" && d.status !== "UPLOADING";

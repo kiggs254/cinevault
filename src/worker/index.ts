@@ -1,8 +1,10 @@
 import "dotenv/config";
+import { statfs } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { Worker, type Job } from "bullmq";
-import { createRedis } from "../lib/redis";
+import { createRedis, getRedisPub } from "../lib/redis";
+import { Semaphore } from "../lib/concurrency";
 import {
   DOWNLOAD_QUEUE,
   GRAB_QUEUE,
@@ -23,7 +25,7 @@ import { prisma } from "../lib/db";
 import { getConfig, type ResolvedConfig } from "../lib/config";
 import { QbClient, parseInfoHash, isHeldByQbittorrent, type QbTorrentInfo } from "../lib/torrent/qbittorrent";
 import { resolveExtraTrackers } from "../lib/torrent/trackers";
-import { TorboxClient, type TorboxTorrent } from "../lib/torbox/client";
+import { TorboxClient, type TorboxAddResult, type TorboxTorrent } from "../lib/torbox/client";
 import {
   reSource,
   grabSeason,
@@ -42,6 +44,7 @@ import {
   type TvTarget,
 } from "../lib/storage/s3";
 import { notifyMediaChanged } from "../lib/jellyfin/admin";
+import { releaseTitleMatches } from "../lib/scoring/scorer";
 import {
   fetchSubtitlesForDownload,
   subtitleCooldownMs,
@@ -78,15 +81,32 @@ const PROGRESS_STEP = 3; // % gained within the window that still counts as move
 const RESOURCE_MAX_PROGRESS = 45; // don't swap a slow (but not dead) download past this %
 const MAX_RESOURCE_ATTEMPTS = 5; // source swaps before giving up (retry-failed keeps going after)
 
-// How many jobs the worker runs at once. Each active download holds a slot for
-// its whole download + S3 upload, so this also bounds simultaneous uploads.
-// Maintenance scans share this pool, hence the default sits above the usual
-// target of 4 concurrent downloads. Tune with the DOWNLOAD_CONCURRENCY env var.
-// NOTE: qBittorrent's own "Maximum active downloads" must be >= this value, or
-// it will queue torrents past its limit even though the worker started them.
-const DOWNLOAD_CONCURRENCY = Math.max(1, Math.floor(Number(process.env.DOWNLOAD_CONCURRENCY)) || 6);
+const envInt = (name: string): number => Math.floor(Number(process.env[name]));
+// Downloads and uploads are limited separately. A download mostly waits on a
+// torrent swarm or on TorBox, which costs almost nothing, so many run at once
+// and one slow torrent can't hold up the rest. Uploads to S3 compete for the
+// same bandwidth, so only a few run at a time and the rest wait their turn.
+// MAX_DOWNLOADS replaces DOWNLOAD_CONCURRENCY, which bounded both at once (the
+// old value is honoured only if it's higher). qBittorrent's own queue is turned
+// off at startup, so it downloads everything the worker adds.
+const MAX_DOWNLOADS = Math.max(1, envInt("MAX_DOWNLOADS") || Math.max(16, envInt("DOWNLOAD_CONCURRENCY") || 0));
+const MAX_UPLOADS = Math.max(1, envInt("MAX_UPLOADS") || 2);
+// TorBox only runs this many downloads at once on the current plan (Essential
+// = 3). Past that it parks new adds in its own queue rather than refusing them.
+const TORBOX_SLOTS = Math.max(1, envInt("TORBOX_SLOTS") || 3);
+// qBittorrent downloads to the server's own disk, and a full disk once took the
+// whole box down. New torrents wait while free space, minus what running
+// torrents still need, would drop below this.
+const DISK_RESERVE_BYTES = Math.max(1, envInt("DISK_RESERVE_GB") || 15) * 1024 ** 3;
+const DISK_POLL_MS = 30_000;
+const DISK_WAIT_MAX_MS = 6 * 60 * 60 * 1000;
 // Search/grab work runs on its own pool so it never waits behind long transfers.
-const GRAB_CONCURRENCY = Math.max(1, Math.floor(Number(process.env.GRAB_CONCURRENCY)) || 4);
+const GRAB_CONCURRENCY = Math.max(1, envInt("GRAB_CONCURRENCY") || 4);
+
+const uploadSlots = new Semaphore(MAX_UPLOADS);
+const torboxSlots = new Semaphore(TORBOX_SLOTS);
+// One qBittorrent add at a time, so each disk check sees the torrents added before it.
+const diskGate = new Semaphore(1);
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // A subtitle fetch deferred by a spent provider quota retries after the reset,
@@ -410,16 +430,69 @@ async function handleStall(
 }
 
 /**
+ * Run an S3 upload once one of the MAX_UPLOADS upload slots is free. While it
+ * waits the row shows UPLOADING at 0% ("waiting to upload" in the app), so the
+ * download itself is finished and other downloads keep going meanwhile.
+ */
+async function withUploadSlot<T>(id: string, fn: () => Promise<T>): Promise<T> {
+  let release = uploadSlots.tryAcquire();
+  if (!release) {
+    await prisma.download.update({ where: { id }, data: { status: "UPLOADING", progress: 0 } }).catch(() => {});
+    await publishProgress({
+      type: "status",
+      downloadId: id,
+      status: "UPLOADING",
+      progress: 0,
+      message: `Downloaded — waiting to upload (${uploadSlots.waiting + 1} in line)`,
+    });
+    release = await uploadSlots.acquire();
+  }
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+// TorBox torrents this process is using right now; the janitor never touches them.
+const torboxInUse = new Set<number>();
+const TORBOX_OWNED_KEY = "torbox:owned"; // every TorBox torrent id Cinevault added
+const TORBOX_JANITOR_MS = 30 * 60 * 1000;
+const TORBOX_STALE_MS = 30 * 60 * 1000;
+
+/** Add a release to TorBox, resolving indexer .torrent URLs that redirect to a magnet. */
+async function addToTorbox(tb: TorboxClient, source: string, title: string): Promise<TorboxAddResult | null> {
+  if (source.startsWith("magnet:")) return tb.addMagnet(source);
+  // Indexer .torrent URLs commonly 302-redirect to EITHER a .torrent file OR a
+  // magnet link. Resolve the redirect manually: hand a magnet to addMagnet,
+  // otherwise fetch the .torrent bytes. (Following the redirect blindly lands on
+  // a magnet: URL, which fetch() rejects — that was the "network" failure.)
+  const first = await fetch(source, { redirect: "manual" }).catch(() => null);
+  if (!first) {
+    console.log(`[torbox] .torrent fetch failed for ${title}: network`);
+    return null;
+  }
+  const loc = first.headers.get("location");
+  if (loc && loc.startsWith("magnet:")) return tb.addMagnet(loc);
+  const tor = loc ? await fetch(loc).catch(() => null) : first;
+  if (!tor || !tor.ok) {
+    console.log(`[torbox] .torrent fetch failed for ${title}: ${tor?.status ?? "network"}`);
+    return null;
+  }
+  return tb.addTorrentFile(await tor.arrayBuffer());
+}
+
+/**
  * Fetch a release via TorBox (debrid) and stream its files DIRECTLY into S3 —
  * the bytes never touch the local disk, so a large or stuck download can't fill
  * the host (that took the whole box down once). Add the magnet, wait until TorBox
  * has the files on its cloud, then pipe each file's HTTP body into a multipart S3
  * upload at its final key. Returns the uploaded keys, or null to fall back to
- * qBittorrent (rate-limited, errored, or too slow).
+ * qBittorrent (no free TorBox slot, refused, errored, or too slow).
  */
 async function streamTorboxToS3(
   id: string,
-  dl: { magnet: string; title: string; season: number | null; episode: number | null },
+  dl: { magnet: string; infoHash: string | null; title: string; season: number | null; episode: number | null },
   cfg: ResolvedConfig,
   dest: {
     s3: ReturnType<typeof makeS3>;
@@ -430,148 +503,254 @@ async function streamTorboxToS3(
   },
 ): Promise<{ keys: string[]; bytes: number; primaryKey: string } | null> {
   const tb = new TorboxClient(cfg.torbox);
-  let added: { torrentId: number; hash?: string } | null;
-  if (dl.magnet.startsWith("magnet:")) {
-    added = await tb.addMagnet(dl.magnet);
-  } else {
-    // Indexer .torrent URLs commonly 302-redirect to EITHER a .torrent file OR a
-    // magnet link. Resolve the redirect manually: hand a magnet to addMagnet,
-    // otherwise fetch the .torrent bytes. (Following the redirect blindly lands on
-    // a magnet: URL, which fetch() rejects — that was the "network" failure.)
-    const first = await fetch(dl.magnet, { redirect: "manual" }).catch(() => null);
-    if (!first) {
-      console.log(`[torbox] .torrent fetch failed for ${dl.title}: network`);
-      return null;
-    }
-    const loc = first.headers.get("location");
-    if (loc && loc.startsWith("magnet:")) {
-      added = await tb.addMagnet(loc);
-    } else {
-      const tor = loc ? await fetch(loc).catch(() => null) : first;
-      if (!tor || !tor.ok) {
-        console.log(`[torbox] .torrent fetch failed for ${dl.title}: ${tor?.status ?? "network"}`);
-        return null;
-      }
-      added = await tb.addTorrentFile(await tor.arrayBuffer());
-    }
-  }
-  if (!added) {
-    console.log(`[torbox] add rejected for ${dl.title} — using qBittorrent (bad key / rate-limited?)`);
+  const hash = (dl.infoHash ?? (dl.magnet.startsWith("magnet:") ? parseInfoHash(dl.magnet) : undefined))?.toLowerCase();
+
+  // A cached release is ready at once and needs no TorBox slot. Anything else
+  // makes TorBox fetch it from the swarm, which takes one of the plan's few
+  // slots. With none free, use qBittorrent now instead of letting TorBox park it.
+  let slot = torboxSlots.tryAcquire();
+  if (!slot && !(hash && (await tb.isCached(hash).catch(() => false)))) {
+    console.log(`[torbox] all ${TORBOX_SLOTS} TorBox slots busy and ${dl.title} isn't cached — using qBittorrent`);
     return null;
   }
-  console.log(`[torbox] queued ${dl.title} (torrent ${added.torrentId})`);
-  void logActivity(`TorBox: fetching ${dl.title}${epTag(dl.season, dl.episode)}…`, {
-    kind: "download",
-    title: dl.title,
-  });
 
-  // Phase 1 — wait until TorBox has the files (its cloud does the torrenting).
-  let info: TorboxTorrent | null = null;
-  const deadline = Date.now() + TORBOX_WAIT_MS;
-  while (Date.now() < deadline) {
-    info = await tb.get(added.torrentId);
-    if (info && (info.download_finished || info.download_present) && info.files.length) break;
-    if (info?.download_state && /error|fail|dead|stall/i.test(info.download_state)) {
-      info = null;
-      break;
+  let torrentId: number | null = null;
+  try {
+    let added = await addToTorbox(tb, dl.magnet, dl.title);
+    if (!added) return null;
+    if (!added.ok && added.error === "DUPLICATE_ITEM" && hash) {
+      // Still on the account from before a restart: carry on with that one.
+      const existing = (await tb.listTorrents().catch(() => [])).find((t) => t.hash === hash);
+      if (existing) added = { ok: true, torrentId: existing.id, hash };
     }
-    await publishProgress({
-      type: "progress",
-      downloadId: id,
-      status: "DOWNLOADING",
-      progress: Math.min(99, Math.round((info?.progress ?? 0) * 100)),
-    });
-    await sleep(TORBOX_POLL_MS);
-  }
-  if (!info || !(info.download_finished || info.download_present) || !info.files.length) {
-    await tb.remove(added.torrentId);
-    return null; // fall back to qBittorrent
-  }
-
-  // Phase 2 — stream each file's HTTP body straight into S3 (no local disk).
-  await setStatus(id, "UPLOADING", 0);
-  void logActivity(`Uploading ${dl.title}${epTag(dl.season, dl.episode)} to S3…`, {
-    kind: "upload",
-    title: dl.title,
-  });
-  const prefix = dest.keyPrefix.replace(/^\/+|\/+$/g, "");
-  // Keep only real media (drop promo/junk; coerce a bogus video extension); a
-  // large file behind a ".exe" is the video, a tiny ".jpg/.txt" is a torrent ad.
-  const candidates = info.files
-    .map((f) => {
-      const n = classifyUploadName(
-        (f.short_name || path.basename(f.name) || `file-${f.id}`).replace(/[/\\]/g, "_"),
-        f.size || 0,
-      );
-      return n ? { item: f, name: n, size: f.size || 0, path: f.name || f.short_name || "" } : null;
-    })
-    .filter(
-      (x): x is { item: (typeof info.files)[number]; name: string; size: number; path: string } =>
-        x !== null,
-    );
-  // One best file per episode (skip extras) so a multi-version pack can't create
-  // duplicate episodes in Jellyfin.
-  let accepted = selectOneFilePerEpisode(candidates).map(({ item, name }) => ({ f: item, name }));
-  if (dest.tv) {
-    const plan = planTvUploads(
-      accepted.map(({ f, name }) => ({ item: f, name, size: f.size || 0, path: f.name || f.short_name || "" })),
-      dest.tv,
-    );
-    for (const d of plan.dropped) console.log(`[torbox] skipped ${d.name}: ${d.reason}`);
-    accepted = plan.keep.map(({ item, name }) => ({ f: item, name }));
-  }
-  if (accepted.length === 0) {
-    await tb.remove(added.torrentId);
-    return null; // nothing but junk — fall back to qBittorrent
-  }
-  const total = accepted.reduce((a, x) => a + (x.f.size || 0), 0);
-  let doneBytes = 0;
-  const keys: string[] = [];
-  let primaryKey = "";
-  let primarySize = -1;
-  for (const { f, name } of accepted) {
-    const key = `${prefix}/${name}`;
-    // TorBox refuses a link now and then (400) when a pack is fetched file after
-    // file. A fresh link a little later works, so retry before giving up — a
-    // skipped file is an episode missing from the season.
-    let res: Response | null = null;
-    for (let attempt = 1; attempt <= TORBOX_FILE_ATTEMPTS; attempt++) {
-      const link = await tb.requestDownloadLink(added.torrentId, f.id);
-      res = link ? await fetch(link).catch(() => null) : null;
-      if (res?.ok && res.body) break;
-      await res?.body?.cancel().catch(() => {});
-      if (attempt < TORBOX_FILE_ATTEMPTS) await sleep(attempt * 10_000);
-    }
-    if (!res?.ok || !res.body) {
-      console.error(`[torbox] file fetch failed for ${name}: ${res?.status ?? "no link"} (gave up after ${TORBOX_FILE_ATTEMPTS} tries)`);
-      continue;
-    }
-    const body = Readable.fromWeb(res.body as Parameters<typeof Readable.fromWeb>[0]);
-    let fileLoaded = 0;
-    try {
-      await uploadStream({
-        s3: dest.s3,
-        bucket: dest.bucket,
-        key,
-        body,
-        onProgress: (loaded) => {
-          doneBytes += loaded - fileLoaded;
-          fileLoaded = loaded;
-          dest.onProgress(doneBytes, total);
-        },
-      });
-      keys.push(key);
-      if ((f.size || 0) > primarySize) {
-        primarySize = f.size || 0;
-        primaryKey = key;
+    if (!added.ok) {
+      // A parked add would start later on its own and take a slot nobody uses.
+      const parkedHash = added.hash?.toLowerCase() ?? hash;
+      if (added.queuedId != null) await tb.removeQueued(added.queuedId);
+      else if (parkedHash) {
+        for (const q of await tb.listQueued().catch(() => [])) if (q.hash === parkedHash) await tb.removeQueued(q.id);
       }
-    } catch (e) {
-      console.error(`[torbox] stream→S3 failed for ${name}:`, (e as Error).message);
+      console.log(
+        `[torbox] add refused for ${dl.title} (${added.error}${added.detail ? `: ${added.detail}` : ""}) — using qBittorrent`,
+      );
+      return null;
+    }
+    torrentId = added.torrentId;
+    torboxInUse.add(torrentId);
+    void getRedisPub().sadd(TORBOX_OWNED_KEY, String(torrentId)).catch(() => {});
+    console.log(`[torbox] queued ${dl.title} (torrent ${torrentId})`);
+    void logActivity(`TorBox: fetching ${dl.title}${epTag(dl.season, dl.episode)}…`, {
+      kind: "download",
+      title: dl.title,
+    });
+
+    // Phase 1 — wait until TorBox has the files (its cloud does the torrenting).
+    let info: TorboxTorrent | null = null;
+    const deadline = Date.now() + TORBOX_WAIT_MS;
+    while (Date.now() < deadline) {
+      info = await tb.get(torrentId);
+      if (info && (info.download_finished || info.download_present) && info.files.length) break;
+      if (info?.download_state && /error|fail|dead|stall/i.test(info.download_state)) {
+        info = null;
+        break;
+      }
+      await publishProgress({
+        type: "progress",
+        downloadId: id,
+        status: "DOWNLOADING",
+        progress: Math.min(99, Math.round((info?.progress ?? 0) * 100)),
+      });
+      await sleep(TORBOX_POLL_MS);
+    }
+    if (!info || !(info.download_finished || info.download_present) || !info.files.length) {
+      return null; // fall back to qBittorrent
+    }
+    // Done on TorBox's side, so it no longer counts against the plan's limit.
+    slot?.();
+    slot = null;
+
+    // Keep only real media (drop promo/junk; coerce a bogus video extension); a
+    // large file behind a ".exe" is the video, a tiny ".jpg/.txt" is a torrent ad.
+    const candidates = info.files
+      .map((f) => {
+        const n = classifyUploadName(
+          (f.short_name || path.basename(f.name) || `file-${f.id}`).replace(/[/\\]/g, "_"),
+          f.size || 0,
+        );
+        return n ? { item: f, name: n, size: f.size || 0, path: f.name || f.short_name || "" } : null;
+      })
+      .filter(
+        (x): x is { item: TorboxTorrent["files"][number]; name: string; size: number; path: string } =>
+          x !== null,
+      );
+    // One best file per episode (skip extras) so a multi-version pack can't create
+    // duplicate episodes in Jellyfin.
+    let accepted = selectOneFilePerEpisode(candidates).map(({ item, name }) => ({ f: item, name }));
+    if (dest.tv) {
+      const plan = planTvUploads(
+        accepted.map(({ f, name }) => ({ item: f, name, size: f.size || 0, path: f.name || f.short_name || "" })),
+        dest.tv,
+      );
+      for (const d of plan.dropped) console.log(`[torbox] skipped ${d.name}: ${d.reason}`);
+      accepted = plan.keep.map(({ item, name }) => ({ f: item, name }));
+    }
+    if (accepted.length === 0) return null; // nothing but junk — fall back to qBittorrent
+    const tid = torrentId;
+
+    // Phase 2 — stream each file's HTTP body straight into S3 (no local disk).
+    return await withUploadSlot(id, async () => {
+      await setStatus(id, "UPLOADING", 0);
+      void logActivity(`Uploading ${dl.title}${epTag(dl.season, dl.episode)} to S3…`, {
+        kind: "upload",
+        title: dl.title,
+      });
+      const prefix = dest.keyPrefix.replace(/^\/+|\/+$/g, "");
+      const total = accepted.reduce((a, x) => a + (x.f.size || 0), 0);
+      let doneBytes = 0;
+      const keys: string[] = [];
+      let primaryKey = "";
+      let primarySize = -1;
+      for (const { f, name } of accepted) {
+        const key = `${prefix}/${name}`;
+        // TorBox refuses a link now and then (400) when a pack is fetched file after
+        // file. A fresh link a little later works, so retry before giving up — a
+        // skipped file is an episode missing from the season.
+        let res: Response | null = null;
+        for (let attempt = 1; attempt <= TORBOX_FILE_ATTEMPTS; attempt++) {
+          const link = await tb.requestDownloadLink(tid, f.id);
+          res = link ? await fetch(link).catch(() => null) : null;
+          if (res?.ok && res.body) break;
+          await res?.body?.cancel().catch(() => {});
+          if (attempt < TORBOX_FILE_ATTEMPTS) await sleep(attempt * 10_000);
+        }
+        if (!res?.ok || !res.body) {
+          console.error(`[torbox] file fetch failed for ${name}: ${res?.status ?? "no link"} (gave up after ${TORBOX_FILE_ATTEMPTS} tries)`);
+          continue;
+        }
+        const body = Readable.fromWeb(res.body as Parameters<typeof Readable.fromWeb>[0]);
+        let fileLoaded = 0;
+        try {
+          await uploadStream({
+            s3: dest.s3,
+            bucket: dest.bucket,
+            key,
+            body,
+            onProgress: (loaded) => {
+              doneBytes += loaded - fileLoaded;
+              fileLoaded = loaded;
+              dest.onProgress(doneBytes, total);
+            },
+          });
+          keys.push(key);
+          if ((f.size || 0) > primarySize) {
+            primarySize = f.size || 0;
+            primaryKey = key;
+          }
+        } catch (e) {
+          console.error(`[torbox] stream→S3 failed for ${name}:`, (e as Error).message);
+        }
+      }
+      return keys.length ? { keys, bytes: total, primaryKey } : null;
+    });
+  } finally {
+    slot?.();
+    if (torrentId != null) {
+      torboxInUse.delete(torrentId);
+      await tb.remove(torrentId); // files are in S3 (or we gave up) — free it on TorBox
+      void getRedisPub().srem(TORBOX_OWNED_KEY, String(torrentId)).catch(() => {});
     }
   }
-  await tb.remove(added.torrentId); // files are in S3 now — free the TorBox slot
-  if (!keys.length) return null;
-  return { keys, bytes: total, primaryKey };
+}
+
+/**
+ * Remove TorBox torrents Cinevault added but no longer uses: ones left behind by
+ * a restart mid-fetch, or parked adds that started later on their own. Left
+ * there they take the plan's few active slots, so every new add gets parked too
+ * and falls back to the slower qBittorrent. Only touches items Cinevault added
+ * (tracked ids, or a hash/release name from its own downloads), never anything
+ * in use, and nothing younger than 30 minutes.
+ */
+async function cleanTorbox(): Promise<void> {
+  const cfg = await getConfig();
+  if (!cfg.torbox.apiKey) return;
+  const tb = new TorboxClient(cfg.torbox);
+  const [torrents, queued] = await Promise.all([tb.listTorrents(), tb.listQueued()]);
+  const owned = new Set(await getRedisPub().smembers(TORBOX_OWNED_KEY).catch(() => [] as string[]));
+  // Before ids were tracked, the only clue is the release: its hash, or a show
+  // or film Cinevault has downloads for (a re-source changes the stored release
+  // name, so the exact name alone misses most leftovers).
+  const rows = await prisma.download.findMany({ select: { infoHash: true, releaseName: true, title: true } });
+  const hashes = new Set(rows.map((r) => r.infoHash?.toLowerCase()).filter(Boolean));
+  const names = new Set(rows.map((r) => normName(r.releaseName)).filter((n) => n.length >= 12));
+  const titles = [...new Set(rows.map((r) => r.title))];
+  const ours = (t: { id: number; hash?: string; name: string }, tracked: boolean) =>
+    tracked ||
+    (t.hash != null && hashes.has(t.hash)) ||
+    names.has(normName(t.name)) ||
+    titles.some((title) => releaseTitleMatches(t.name, title));
+  const old = (t: { createdAt: number }) => t.createdAt > 0 && Date.now() - t.createdAt > TORBOX_STALE_MS;
+
+  let removed = 0;
+  for (const t of torrents) {
+    if (torboxInUse.has(t.id) || !old(t) || !ours(t, owned.has(String(t.id)))) continue;
+    await tb.remove(t.id);
+    await getRedisPub().srem(TORBOX_OWNED_KEY, String(t.id)).catch(() => {});
+    removed++;
+  }
+  for (const q of queued) {
+    if (!old(q) || !ours(q, false)) continue;
+    await tb.removeQueued(q.id);
+    removed++;
+  }
+  if (removed) console.log(`[torbox] cleaned up ${removed} leftover TorBox item(s)`);
+}
+
+/**
+ * Wait until the server's disk has room for one more qBittorrent download. Room
+ * = free space, minus what running torrents still have to write, minus this
+ * download, staying above DISK_RESERVE_BYTES. Returns a release to call once the
+ * torrent is added, so the next check counts it. Gives up after DISK_WAIT_MAX_MS.
+ */
+async function admitToDisk(id: string, qb: QbClient, dir: string, needBytes: number, title: string): Promise<() => void> {
+  const started = Date.now();
+  let told = false;
+  for (;;) {
+    const release = await diskGate.acquire();
+    let room: { free: number; pending: number } | null = null;
+    try {
+      const st = await statfs(dir);
+      const free = Number(st.bavail) * Number(st.bsize);
+      const torrents = await qb.list(CATEGORY);
+      const pending = torrents
+        .filter((t) => !isComplete(t))
+        .reduce((a, t) => a + Math.max(0, (t.size || 0) - (t.completed || 0)), 0);
+      room = { free, pending };
+    } catch (e) {
+      console.error("[disk] couldn't check free space:", (e as Error).message);
+    }
+    // Can't tell (statfs/qBit hiccup)? Don't block downloads on it.
+    if (!room || room.free - room.pending - needBytes >= DISK_RESERVE_BYTES) return release;
+    release();
+
+    const gb = (n: number) => (n / 1024 ** 3).toFixed(1);
+    if (Date.now() - started > DISK_WAIT_MAX_MS) {
+      throw new Error(
+        `Not enough disk space for ${title} (${gb(needBytes)} GB) — ${gb(room.free)} GB free, ${gb(room.pending)} GB still downloading`,
+      );
+    }
+    if (!told) {
+      told = true;
+      console.log(`[disk] ${title} waiting for space: ${gb(room.free)} GB free, ${gb(room.pending)} GB pending, needs ${gb(needBytes)} GB`);
+      await publishProgress({
+        type: "status",
+        downloadId: id,
+        status: "DOWNLOADING",
+        progress: 0,
+        message: "Waiting for disk space on the server",
+      });
+    }
+    await sleep(DISK_POLL_MS);
+  }
 }
 
 async function processDownload(id: string): Promise<void> {
@@ -624,7 +803,7 @@ async function processDownload(id: string): Promise<void> {
   if (cfg.torbox.apiKey && /^(magnet:|https?:)/i.test(dl.magnet)) {
     uploaded = await streamTorboxToS3(
       id,
-      { magnet: dl.magnet, title: dl.title, season: dl.season, episode: dl.episode },
+      { magnet: dl.magnet, infoHash: dl.infoHash, title: dl.title, season: dl.season, episode: dl.episode },
       cfg,
       { s3, bucket: cfg.s3.bucket, keyPrefix, tv: tvTarget, onProgress: emitUpload },
     ).catch((e) => {
@@ -651,16 +830,22 @@ async function processDownload(id: string): Promise<void> {
       if (tagged && torrentMatchesRelease(tagged.name, dl.releaseName)) info = tagged;
     }
     if (!info) {
-      const isMagnet = dl.magnet.startsWith("magnet:");
-      const beforeHashes = await categoryHashes(qb);
-      await qb.addTorrent({
-        magnet: isMagnet ? dl.magnet : undefined,
-        torrentUrl: isMagnet ? undefined : dl.magnet,
-        savePath: cfg.prefs.downloadDir,
-        category: CATEGORY,
-        tag: id,
-      });
-      info = await waitForTorrent(qb, id, expectedHash, dl.releaseName, beforeHashes, REGISTER_TIMEOUT_MS);
+      // Only add once the disk has room for it (see admitToDisk).
+      const admitted = await admitToDisk(id, qb, cfg.prefs.downloadDir, Number(dl.sizeBytes ?? 0), dl.title);
+      try {
+        const isMagnet = dl.magnet.startsWith("magnet:");
+        const beforeHashes = await categoryHashes(qb);
+        await qb.addTorrent({
+          magnet: isMagnet ? dl.magnet : undefined,
+          torrentUrl: isMagnet ? undefined : dl.magnet,
+          savePath: cfg.prefs.downloadDir,
+          category: CATEGORY,
+          tag: id,
+        });
+        info = await waitForTorrent(qb, id, expectedHash, dl.releaseName, beforeHashes, REGISTER_TIMEOUT_MS);
+      } finally {
+        admitted();
+      }
     }
     if (!info) throw new Error("Torrent failed to register in qBittorrent");
 
@@ -674,18 +859,21 @@ async function processDownload(id: string): Promise<void> {
       if (cfg.prefs.deleteAfterUpload) await qb.delete([hash], true).catch(() => {});
     };
 
-    await setStatus(id, "UPLOADING", 0);
-    void logActivity(`Uploading ${dl.title}${epTag(dl.season, dl.episode)} to S3…`, {
-      kind: "upload",
-      title: dl.title,
-    });
-    uploaded = await uploadContent({
-      s3,
-      bucket: cfg.s3.bucket,
-      contentPath,
-      keyPrefix,
-      tv: tvTarget,
-      onProgress: emitUpload,
+    const bucket = cfg.s3.bucket; // checked above; a closure loses that narrowing
+    uploaded = await withUploadSlot(id, async () => {
+      await setStatus(id, "UPLOADING", 0);
+      void logActivity(`Uploading ${dl.title}${epTag(dl.season, dl.episode)} to S3…`, {
+        kind: "upload",
+        title: dl.title,
+      });
+      return uploadContent({
+        s3,
+        bucket,
+        contentPath,
+        keyPrefix,
+        tv: tvTarget,
+        onProgress: emitUpload,
+      });
     });
   }
 
@@ -848,8 +1036,10 @@ const MAINTENANCE: Record<string, () => Promise<unknown>> = {
   "seerr-user-sync": syncSeerrUsers,
 };
 
-// Transfer worker: only the actual downloads (qBittorrent → S3). Kept on its own
-// pool so a burst of these long jobs can't starve searches/new grabs.
+// Transfer worker: the actual downloads (TorBox or qBittorrent → S3), up to
+// MAX_DOWNLOADS at once, each queuing for one of MAX_UPLOADS upload slots when its
+// download is done. Kept on its own pool so a burst of these long jobs can't
+// starve searches/new grabs.
 const worker = new Worker<DownloadJobData>(
   DOWNLOAD_QUEUE,
   async (job: Job<DownloadJobData>) => {
@@ -907,7 +1097,7 @@ const worker = new Worker<DownloadJobData>(
   },
   {
     connection: createRedis(),
-    concurrency: DOWNLOAD_CONCURRENCY,
+    concurrency: MAX_DOWNLOADS,
     // A killed worker's in-flight jobs stall and are re-run on restart; allow
     // several stalls so repeated redeploys mid-download don't fail the job.
     stalledInterval: 30_000,
@@ -1049,7 +1239,7 @@ async function recoverInterrupted(): Promise<void> {
 
 /**
  * Disable qBittorrent's own download queue so it downloads everything we add — the
- * worker (DOWNLOAD_CONCURRENCY) is the single limiter. Otherwise qBit parks extra
+ * worker (MAX_DOWNLOADS) is the single limiter. Otherwise qBit parks extra
  * torrents as "queued" (0 speed), which the stall detector would mistake for dead
  * sources and fail — the cause of a big overnight batch all failing.
  */
@@ -1074,13 +1264,20 @@ async function configureQbittorrent(): Promise<void> {
 }
 
 worker.on("ready", () => {
-  console.log(`[worker] ready — downloads×${DOWNLOAD_CONCURRENCY}, grabs×${GRAB_CONCURRENCY}`);
+  console.log(
+    `[worker] ready — downloads×${MAX_DOWNLOADS}, uploads×${MAX_UPLOADS}, TorBox slots×${TORBOX_SLOTS}, grabs×${GRAB_CONCURRENCY}`,
+  );
   // Seed the bootstrap admin + adopt any legacy ownerless rows before scans run.
   void ensureBootstrapAdmin()
     .then(() => console.log("[worker] bootstrap admin ensured"))
     .catch((e) => console.error("[worker] bootstrap admin failed:", (e as Error).message));
   void configureQbittorrent();
   void recoverInterrupted();
+  // Clear TorBox leftovers now and then, so they never sit on the plan's slots.
+  const sweepTorbox = () =>
+    void cleanTorbox().catch((e) => console.error("[torbox] cleanup failed:", (e as Error).message));
+  setTimeout(sweepTorbox, 2 * 60 * 1000);
+  setInterval(sweepTorbox, TORBOX_JANITOR_MS);
   void schedulePeriodicJobs()
     .then(() => console.log("[worker] periodic jobs scheduled (scan, follows, reco, retention)"))
     .catch(() => {});
