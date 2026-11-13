@@ -331,8 +331,38 @@ export function classifyUploadName(name: string, sizeBytes: number): string | nu
 /** Season-folder subtrees that are extras, not episodes — even if named SxxEyy. */
 const EXTRAS_PATH =
   /(^|[/\\])(extras?|featurettes?|specials?|samples?|bonus|interviews?|deleted[ ._-]?scenes|behind[ ._-]?the[ ._-]?scenes|bloopers?|making[ ._-]?of)([/\\]|$)/i;
-/** SxxEyy anywhere in a filename. */
-const EPISODE_RE = /s(\d{1,2})e(\d{1,3})/i;
+/**
+ * An episode tag anywhere in a filename: "S02E07", "s02.e07", "S02E07E08", or the
+ * "2x07" style some packs use. Every check that asks "which episode is this
+ * file?" goes through here, so a pack named one way can't look missing to the
+ * code that reads names the other way (Futurama season 2, 2026-11-13).
+ */
+const EPISODE_TAG_RE = /s(\d{1,2})[\s._-]*e(\d{1,3})(?:[\s._-]*e(\d{1,3}))?|\b(\d{1,2})x(\d{2,3})\b/i;
+
+export interface EpisodeTag {
+  season: number;
+  episode: number;
+  /** Second episode of a double ("S01E01E02"). */
+  episode2?: number;
+  /** The matched text, e.g. "2x07". */
+  text: string;
+  /** True for the "2x07" style. */
+  nxn: boolean;
+}
+
+/** The season/episode a filename names, or null. */
+export function parseEpisodeTag(name: string): EpisodeTag | null {
+  const m = EPISODE_TAG_RE.exec(name);
+  if (!m) return null;
+  if (m[4] != null) return { season: Number(m[4]), episode: Number(m[5]), text: m[0], nxn: true };
+  return {
+    season: Number(m[1]),
+    episode: Number(m[2]),
+    ...(m[3] != null ? { episode2: Number(m[3]) } : {}),
+    text: m[0],
+    nxn: false,
+  };
+}
 /** Foreign-language / dual-audio markers — de-prioritised so the English file wins. */
 const FOREIGN_TAG = /\b(ita|spa|esp|fre|fra|vf|ger|deu|rus|multi|dual|vostfr|hindi|tam|tel|kor|jpn|jap|por|dan|swe|nor|nl|pl|cz|hun)\b/i;
 
@@ -350,8 +380,8 @@ export function packFileScore(name: string, size: number): number {
 
 /** Parsed "season x episode" key for a filename, or null if it isn't an episode. */
 export function episodeKeyOf(name: string): string | null {
-  const m = EPISODE_RE.exec(name);
-  return m ? `${Number(m[1])}x${Number(m[2])}` : null;
+  const t = parseEpisodeTag(name);
+  return t ? `${t.season}x${t.episode}` : null;
 }
 
 /** True if a file's full path lives under an extras/featurettes/sample subtree. */
@@ -374,7 +404,9 @@ export function selectOneFilePerEpisode<T>(
   const passthrough: { item: T; name: string }[] = [];
   for (const f of files) {
     if (isExtrasPath(f.path)) continue;
-    const key = episodeKeyOf(f.name);
+    // Only videos compete for an episode; a subtitle named for the episode used
+    // to lose to its own (bigger) video and be dropped.
+    const key = SUBTITLE_EXT.test(f.name) ? null : episodeKeyOf(f.name);
     if (!key) {
       passthrough.push({ item: f.item, name: f.name });
       continue;
@@ -396,7 +428,6 @@ export interface TvTarget {
   episode: number | null;
 }
 
-const SXE_RE = /s(\d{1,2})[\s._-]*e(\d{1,3})|\b(\d{1,2})x(\d{2,3})\b/i;
 /** "S05M01", "S07X01", "S03" — a season with no (standard) episode number. */
 const SEASON_ONLY_RE = /\bs(\d{1,2})(?!\d)/i;
 const PATH_SEASON_RE = /(?:^|\/)(?:season|series|s)[\s._-]*0*(\d{1,2})(?=\/|$|[\s._-])/i;
@@ -435,13 +466,13 @@ export function planTvUploads<T>(
     const sub = SUBTITLE_EXT.test(f.name);
     const suffix = f.name.match(NAME_SUFFIX_RE)?.[0] ?? "";
     const stem = f.name.slice(0, f.name.length - suffix.length);
-    const sxe = SXE_RE.exec(stem);
+    const tag = parseEpisodeTag(stem);
     let season: number | null = null;
     let episode: number | null = null;
     let token: RegExpExecArray | null = null;
-    if (sxe) {
-      season = Number(sxe[1] ?? sxe[3]);
-      episode = Number(sxe[2] ?? sxe[4]);
+    if (tag) {
+      season = tag.season;
+      episode = tag.episode;
     } else {
       const so = SEASON_ONLY_RE.exec(stem);
       const dir = path.posix.dirname(f.path.replace(/\\/g, "/"));
@@ -451,9 +482,9 @@ export function planTvUploads<T>(
       if (token) episode = Number(token[1]);
     }
     // Text before an SxxEyy names the show, when there is any.
-    const lead = sxe ? stem.slice(0, sxe.index).replace(/[\s._\-[(]+$/, "") : "";
+    const lead = tag ? stem.slice(0, stem.indexOf(tag.text)).replace(/[\s._\-[(]+$/, "") : "";
     const otherShow = /[a-z]{2}/i.test(lead) && !releaseTitleMatches(stem, target.show);
-    return { f, sub, suffix, stem, sxe: !!sxe, season, episode, token, otherShow };
+    return { f, sub, suffix, stem, sxe: !!tag, tag, season, episode, token, otherShow };
   });
 
   // Only filter by show when the pack does contain ours — a release named in
@@ -497,8 +528,16 @@ export function planTvUploads<T>(
       add(p.f.item, p.f.name); // nothing in this pack is numbered — keep as is
       continue;
     }
-    if (p.sxe) {
+    if (p.tag && !p.tag.nxn) {
       add(p.f.item, p.f.name);
+      continue;
+    }
+    if (p.tag) {
+      // "Futurama [2x07] A Head in the Polls" → "Futurama [S02E07] A Head in the Polls",
+      // so every stored episode reads the same way.
+      const stem = p.stem.replace(p.tag.text, `S${pad(p.tag.season)}E${pad(p.tag.episode)}`);
+      renamedStems.set(p.stem, stem);
+      add(p.f.item, `${stem}${p.suffix}`);
       continue;
     }
     const rest = (p.token ? p.stem.replace(p.token[0], " ") : "")

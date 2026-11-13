@@ -5,7 +5,7 @@ import { grabEpisode, ownedEpisodeKeys, EPISODE_AVAILABLE_DELAY } from "./downlo
 import { notifyUser } from "../telegram/client";
 import { getTvDetails, getSeasonEpisodes, searchTitle } from "../metadata/tmdb";
 import { enqueueSeasonGrab } from "../queue";
-import { makeS3, listObjects } from "../storage/s3";
+import { makeS3, listObjects, parseEpisodeTag } from "../storage/s3";
 import { getWatchingSeries, getWatchedEpisodes, jellyfinReady } from "../jellyfin/client";
 import type { FollowedShow } from "@prisma/client";
 
@@ -14,7 +14,14 @@ const DAY = 24 * 60 * 60 * 1000;
 /** Follow a show by TMDB id (enriched from TMDB). Idempotent. */
 export async function followShow(
   tmdbId: number,
-  opts: { source?: string; autoDownload?: boolean; quality?: string; userId?: string | null } = {},
+  opts: {
+    source?: string;
+    autoDownload?: boolean;
+    quality?: string;
+    userId?: string | null;
+    /** Download the latest released season right away (default true). */
+    grabLatest?: boolean;
+  } = {},
 ): Promise<FollowedShow | null> {
   const cfg = await getConfig();
   if (!cfg.tmdb.apiKey) return null;
@@ -44,7 +51,7 @@ export async function followShow(
   const released = d.seasons
     .filter((s) => s.seasonNumber >= 1 && !!s.airDate && s.airDate <= today && s.episodeCount > 0)
     .map((s) => s.seasonNumber);
-  if (released.length && (opts.autoDownload ?? true)) {
+  if (released.length && (opts.autoDownload ?? true) && (opts.grabLatest ?? true)) {
     await enqueueSeasonGrab({
       tmdbId,
       title: d.title,
@@ -211,7 +218,15 @@ export async function autoFollowFromJellyfin(): Promise<{ added: number }> {
         select: { id: true },
       });
       if (exists) continue;
-      const created = await followShow(tmdbId, { source: "jellyfin", autoDownload: true, userId: u.id });
+      // They're already watching what's in the library, so only keep up with new
+      // episodes from here. Grabbing the latest season instead pulled all of
+      // Futurama season 11 for someone watching season 1 (2026-11-13).
+      const created = await followShow(tmdbId, {
+        source: "jellyfin",
+        autoDownload: true,
+        userId: u.id,
+        grabLatest: false,
+      });
       if (created) {
         added++;
         await notifyUser(
@@ -296,9 +311,6 @@ export async function scanFollowedShows(): Promise<{ checked: number; grabbed: n
   return { checked: shows.length, grabbed };
 }
 
-/** Pull the episode number(s) out of a release filename (handles S02E07E08). */
-const EP_RE = /s(\d{1,2})e(\d{1,2})(?:e(\d{1,2}))?/i;
-
 /**
  * Season packs are frequently mislabeled or partial — a "COMPLETE" torrent that
  * really only holds a few episodes — so a whole-season download can land with
@@ -359,10 +371,12 @@ export async function backfillIncompleteSeasons(): Promise<{ checked: number; gr
         if (en.isFolder) continue;
         // Only this season's episodes count: a misfiled S01E05 in the Season 02
         // folder must not make S02E05 look present.
-        const m = EP_RE.exec(en.key.split("/").pop() ?? "");
-        if (m && Number(m[1]) === season) {
-          present.add(Number(m[2]));
-          if (m[3]) present.add(Number(m[3]));
+        // parseEpisodeTag reads "2x07" too: a pack named that way looked
+        // entirely missing and was grabbed again episode by episode.
+        const t = parseEpisodeTag(en.key.split("/").pop() ?? "");
+        if (t && t.season === season) {
+          present.add(t.episode);
+          if (t.episode2 != null) present.add(t.episode2);
         }
       }
       const inFlight = await prisma.download.findMany({
