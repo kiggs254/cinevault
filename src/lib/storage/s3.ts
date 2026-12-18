@@ -18,6 +18,13 @@ import { releaseTitleMatches } from "../scoring/scorer";
 
 export type S3Config = ResolvedConfig["s3"];
 
+// iDrive e2 caps each connection well below 1 MB/s, so an upload's speed grows
+// with the parts in flight. Measured from the server on 2026-12-19: 4 x 16 MB
+// managed ~3 MB/s, 32 x 8 MB ~14 MB/s. Each upload buffers about
+// parts x part size in memory (256 MB here). Tune with S3_UPLOAD_PARALLEL.
+const UPLOAD_PART_BYTES = 8 * 1024 * 1024;
+const UPLOAD_PARTS_IN_FLIGHT = Math.max(1, Math.floor(Number(process.env.S3_UPLOAD_PARALLEL)) || 32);
+
 /** Build an S3 client for Contabo / any S3-compatible endpoint. */
 export function makeS3(cfg: S3Config): S3Client {
   if (!cfg.endpoint || !cfg.accessKeyId || !cfg.secretAccessKey) {
@@ -138,8 +145,8 @@ export async function uploadContent(opts: {
         Body: fs.createReadStream(f.abs),
         ContentType: guessType(f.abs),
       },
-      queueSize: 4,
-      partSize: 16 * 1024 * 1024,
+      queueSize: UPLOAD_PARTS_IN_FLIGHT,
+      partSize: UPLOAD_PART_BYTES,
     });
     upload.on("httpUploadProgress", (p) => {
       const loaded = p.loaded ?? 0;
@@ -178,8 +185,8 @@ export async function uploadStream(opts: {
       Body: opts.body,
       ContentType: opts.contentType ?? guessType(opts.key),
     },
-    queueSize: 4,
-    partSize: 16 * 1024 * 1024,
+    queueSize: UPLOAD_PARTS_IN_FLIGHT,
+    partSize: UPLOAD_PART_BYTES,
   });
   if (opts.onProgress) {
     upload.on("httpUploadProgress", (p) => opts.onProgress!(p.loaded ?? 0));
