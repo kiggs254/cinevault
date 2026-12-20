@@ -98,6 +98,17 @@ const SECTIONS: Section[] = [
   },
   {
     group: "media",
+    title: "Silo (rescan on download)",
+    desc: "When a download finishes, is removed or gets subtitles, Silo rescans just that season or movie folder, so new titles appear in seconds. Needs a Silo admin API key (sa_…). On the same Docker network use http://silo:8080.",
+    test: "silo",
+    fields: [
+      { k: "siloUrl", label: "Silo URL (internal)", type: "url", placeholder: "http://silo:8080" },
+      { k: "siloApiKey", label: "Silo admin API key", type: "secret" },
+      { k: "siloMediaRoot", label: "Media folder as Silo sees it", type: "text", placeholder: "/mnt/media" },
+    ],
+  },
+  {
+    group: "media",
     title: "Requests from Moonfin (Seerr)",
     desc: "Members request from the Moonfin app: its search reaches Seerr through the Moonbase plugin in Jellyfin, and Seerr's webhook hands each request to Cinevault to download into that member's library. Seerr runs privately beside Jellyfin with no Radarr/Sonarr (use http://seerr:5055). Point Seerr's Webhook notification at /api/integrations/seerr on this app, with the Authorization header set to \"Bearer <webhook secret>\".",
     test: "seerr",

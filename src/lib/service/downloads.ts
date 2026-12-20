@@ -1,4 +1,5 @@
 import { prisma } from "../db";
+import { notifyLibraries } from "../media-servers";
 import { getConfig, type ResolvedConfig } from "../config";
 import { planQuery } from "../llm/search-planner";
 import { ProwlarrClient, categoriesForKind } from "../indexers/prowlarr";
@@ -13,7 +14,6 @@ import {
 } from "../scoring/scorer";
 import { getSeasonEpisodes, getTvDetails, getTitle, type TmdbEpisode } from "../metadata/tmdb";
 import { makeS3, deleteObject, renameObject, headObjectSize, classifyStoredFile } from "../storage/s3";
-import { notifyMediaChanged } from "../jellyfin/admin";
 import { notifyActivity } from "../telegram/client";
 import { Prisma, type Download } from "@prisma/client";
 import { enqueueDownload, enqueueEpisodeGrab } from "../queue";
@@ -1018,7 +1018,7 @@ export async function repairMislabeledMedia(): Promise<{ fixed: number; removed:
       },
     });
   }
-  await notifyMediaChanged(cfg.jellyfin, touched, cfg.s3.basePrefix).catch(() => {});
+  await notifyLibraries(cfg, touched).catch(() => {});
   return { fixed, removed };
 }
 

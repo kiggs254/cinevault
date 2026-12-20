@@ -63,6 +63,9 @@ const schema = z.object({
   JELLYFIN_URL: z.string().optional(), // internal, e.g. http://jellyfin:8096
   JELLYFIN_PUBLIC_URL: z.string().optional(), // browser-facing, e.g. https://jellyfin.kiggs.co.ke
   JELLYFIN_API_KEY: z.string().optional(),
+  SILO_URL: z.string().optional(), // internal, e.g. http://silo:8080
+  SILO_API_KEY: z.string().optional(), // Silo admin API key (sa_…)
+  SILO_MEDIA_ROOT: z.string().optional(), // media folder as Silo sees it, default /mnt/media
   JELLYFIN_USER_ID: z.string().optional(),
 
   // Telegram bot — two-way agent chat + push notifications

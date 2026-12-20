@@ -5,6 +5,7 @@ import { ProwlarrClient } from "@/lib/indexers/prowlarr";
 import { bucketReachable, makeS3 } from "@/lib/storage/s3";
 import { providerFor } from "@/lib/llm/providers";
 import { tgApi, sendMessage } from "@/lib/telegram/client";
+import { siloScanStatus } from "@/lib/silo/scan";
 import { setJellyfinRequestLink, triggerLibraryScan } from "@/lib/jellyfin/admin";
 import { repairMislabeledMedia } from "@/lib/service/downloads";
 import { checkSubtitleProviders, pendingSubtitleCount } from "@/lib/subtitles/service";
@@ -29,12 +30,14 @@ const ALLOWED_SETTINGS = new Set([
   "subtitlesEnabled", "subtitlesAutoNew", "subtitlesAutoSweep",
   "subtitleLanguages", "subtitlesHearingImpaired", "opensubtitlesUsername",
   "seerrUrl",
+  "siloUrl", "siloMediaRoot",
 ]);
 const ALLOWED_SECRETS = new Set([
   "moonshotApiKey", "mimoApiKey", "qbitPassword", "prowlarrApiKey", "s3SecretAccessKey", "tmdbApiKey",
   "jellyfinApiKey", "telegramBotToken", "torboxApiKey",
   "subdlApiKey", "opensubtitlesApiKey", "opensubtitlesPassword",
   "seerrApiKey", "seerrWebhookSecret",
+  "siloApiKey",
 ]);
 
 /** Settings are admin-only. */
@@ -121,6 +124,9 @@ export async function POST(req: Request) {
         if (!res.ok) throw new Error(`Jellyfin returned ${res.status}`);
         const info = (await res.json()) as { Version?: string; ServerName?: string };
         return NextResponse.json({ ok: true, message: `${info.ServerName ?? "Jellyfin"} ${info.Version ?? ""}`.trim() });
+      }
+      case "silo": {
+        return NextResponse.json(await siloScanStatus(cfg.silo));
       }
       case "telegram": {
         if (!cfg.telegram.botToken) throw new Error("Bot token required");

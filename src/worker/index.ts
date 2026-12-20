@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { notifyLibraries } from "../lib/media-servers";
 import { statfs } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -43,7 +44,6 @@ import {
   planTvUploads,
   type TvTarget,
 } from "../lib/storage/s3";
-import { notifyMediaChanged } from "../lib/jellyfin/admin";
 import { releaseTitleMatches } from "../lib/scoring/scorer";
 import {
   fetchSubtitlesForDownload,
@@ -910,7 +910,7 @@ async function processDownload(id: string): Promise<void> {
   });
   await publishProgress({ type: "status", downloadId: id, status: "COMPLETED", progress: 100 });
   // Index just the new files in Jellyfin (Jellyfin batches these itself).
-  void notifyMediaChanged(cfg.jellyfin, keys, cfg.s3.basePrefix).catch(() => {});
+  void notifyLibraries(cfg, keys).catch(() => {});
   // Subtitles run on the grab pool so they never hold a transfer slot. One fetch
   // covers every member riding on this same S3 object. With automatic fetching
   // switched off, subtitles only ever arrive when someone asks for them.
@@ -1152,7 +1152,7 @@ const grabWorker = new Worker<DownloadJobData>(
         const r = await fetchSubtitlesForDownload(job.data.downloadId);
         if (r.touched.length) {
           const cfg = await getConfig();
-          await notifyMediaChanged(cfg.jellyfin, r.touched, cfg.s3.basePrefix).catch(() => {});
+          await notifyLibraries(cfg, r.touched).catch(() => {});
         }
         // Every provider was out of quota, so nothing was actually tried. Come
         // back once it resets — with the automatic sweep switched off, nothing

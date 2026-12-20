@@ -37,6 +37,8 @@ export interface ResolvedConfig {
     legalIndexerIds: number[];
   };
   jellyfin: { url?: string; publicUrl?: string; apiKey?: string; userId?: string };
+  /** Optional Silo media server, told to rescan what changed (like Jellyfin). */
+  silo: { url?: string; apiKey?: string; mediaRoot: string };
   subtitles: {
     enabled: boolean; // master switch — off means no subtitles at all, requests included
     autoNew: boolean; // fetch automatically as each download finishes
@@ -79,6 +81,7 @@ const SECRET_KEYS = [
   "liveTvKey",
   "seerrApiKey",
   "seerrWebhookSecret",
+  "siloApiKey",
 ] as const;
 type SecretKey = (typeof SECRET_KEYS)[number];
 
@@ -194,6 +197,12 @@ export async function getConfig(): Promise<ResolvedConfig> {
         ? (settings.legalIndexerIds as unknown[]).map(Number).filter((n) => !Number.isNaN(n))
         : [],
     },
+    silo: {
+      url: str(settings.siloUrl) ?? env.SILO_URL,
+      apiKey: dec("siloApiKey") ?? env.SILO_API_KEY,
+      // Where Silo sees the media folder that holds "TV/…" and "Movies/…".
+      mediaRoot: str(settings.siloMediaRoot) ?? env.SILO_MEDIA_ROOT ?? "/mnt/media",
+    },
     jellyfin: {
       url: str(settings.jellyfinUrl) ?? env.JELLYFIN_URL,
       publicUrl: str(settings.jellyfinPublicUrl) ?? env.JELLYFIN_PUBLIC_URL,
@@ -275,6 +284,7 @@ export async function getMaskedConfig() {
     liveTvKey: false, // no env fallback — self-generated on first use
     seerrApiKey: !!env.SEERR_API_KEY,
     seerrWebhookSecret: !!env.SEERR_WEBHOOK_SECRET,
+    siloApiKey: !!env.SILO_API_KEY,
   };
   const secretsSet = Object.fromEntries(
     SECRET_KEYS.map((k) => [k, !!secrets[k] || envSecretPresent[k]]),

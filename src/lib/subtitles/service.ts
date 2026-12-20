@@ -15,10 +15,10 @@
  *     provider quota.
  */
 import { Prisma } from "@prisma/client";
+import { notifyLibraries } from "../media-servers";
 import { prisma } from "../db";
 import { getConfig, type ResolvedConfig } from "../config";
 import { makeS3, listObjects, putObject, renameObject, isVideoKey } from "../storage/s3";
-import { notifyMediaChanged } from "../jellyfin/admin";
 import { enqueueSubtitleFetch } from "../queue";
 import { logActivity } from "../activity";
 import {
@@ -422,7 +422,7 @@ export async function sweepSubtitles(opts?: { manual?: boolean }): Promise<{
     }
   }
 
-  await notifyMediaChanged(cfg.jellyfin, touched, cfg.s3.basePrefix).catch(() => {});
+  await notifyLibraries(cfg, touched).catch(() => {});
   const remaining = Math.max(0, due.length - batch.length) + deferred;
 
   // Say out loud when a provider's daily cap is what stopped us — otherwise a
