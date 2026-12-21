@@ -38,7 +38,7 @@ export interface ResolvedConfig {
   };
   jellyfin: { url?: string; publicUrl?: string; apiKey?: string; userId?: string };
   /** Optional Silo media server, told to rescan what changed (like Jellyfin). */
-  silo: { url?: string; apiKey?: string; mediaRoot: string };
+  silo: { url?: string; publicUrl?: string; apiKey?: string; mediaRoot: string };
   subtitles: {
     enabled: boolean; // master switch — off means no subtitles at all, requests included
     autoNew: boolean; // fetch automatically as each download finishes
@@ -199,6 +199,7 @@ export async function getConfig(): Promise<ResolvedConfig> {
     },
     silo: {
       url: str(settings.siloUrl) ?? env.SILO_URL,
+      publicUrl: str(settings.siloPublicUrl) ?? env.SILO_PUBLIC_URL,
       apiKey: dec("siloApiKey") ?? env.SILO_API_KEY,
       // Where Silo sees the media folder that holds "TV/…" and "Movies/…".
       mediaRoot: str(settings.siloMediaRoot) ?? env.SILO_MEDIA_ROOT ?? "/mnt/media",

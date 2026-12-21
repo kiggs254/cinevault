@@ -5,6 +5,7 @@ import {
   RotateCw,
   Trash2,
   Film,
+  Headphones,
   Download as DownIcon,
   UploadCloud,
   Users,
@@ -26,6 +27,7 @@ function fmtDateTime(iso: string): string {
 }
 
 function kindLabel(d: DownloadDTO): string {
+  if (d.kind === "AUDIOBOOK") return d.author ? `Audiobook · ${d.author}` : "Audiobook";
   let s = String(d.kind);
   if (d.season != null) s += ` · Season ${d.season}`;
   if (d.episode != null) s += ` · Episode ${d.episode}`;
@@ -116,7 +118,7 @@ export function DownloadRow({
               <img src={d.posterUrl} alt="" className="h-full w-full object-cover" />
             ) : (
               <span className="flex h-full w-full items-center justify-center text-faint">
-                <Film size={20} />
+                {d.kind === "AUDIOBOOK" ? <Headphones size={20} /> : <Film size={20} />}
               </span>
             )}
           </div>

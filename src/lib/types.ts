@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export type MediaKind = "MOVIE" | "TV" | "MUSIC" | "SOFTWARE" | "OTHER";
+export type MediaKind = "MOVIE" | "TV" | "MUSIC" | "SOFTWARE" | "OTHER" | "AUDIOBOOK";
 
 /* ------------------------------------------------------------------ *
  * Taste profile (AI-distilled from Jellyfin watch + download history) *
@@ -166,6 +166,8 @@ export interface DownloadJobData {
   subtitleRetry?: number;
   /** tmdb-request only: what to download, and for whom. */
   tmdbRequest?: TmdbRequestData;
+  /** silo-scan only: stored keys that changed. */
+  siloKeys?: string[];
 }
 
 export interface ProgressEvent {
@@ -213,6 +215,8 @@ export interface DownloadDTO {
   s3Key: string | null;
   posterUrl: string | null;
   overview: string | null;
+  asin: string | null;
+  author: string | null;
   error: string | null;
   createdAt: string;
   updatedAt: string;

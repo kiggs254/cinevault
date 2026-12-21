@@ -1,12 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { RefreshCw, X, Play, FolderOpen, Tv, Film, HardDrive, Loader2, Trash2, Search as SearchIcon } from "lucide-react";
+import Link from "next/link";
+import { RefreshCw, X, Play, FolderOpen, Tv, Film, HardDrive, Headphones, Loader2, Trash2, Search as SearchIcon } from "lucide-react";
 import { overallProgress } from "@/lib/progress";
 import { jsonFetch } from "@/lib/client";
 import { formatBytes } from "@/lib/util";
 import { EpisodeBrowser } from "@/components/episode-browser";
 import { SubtitlesPanel } from "@/components/subtitles-panel";
+import { siloLink } from "@/components/audiobook-modal";
 import { useConfirm } from "@/components/confirm-dialog";
 import { useLiveRefresh } from "@/components/use-live-refresh";
 
@@ -29,6 +31,8 @@ interface TitleGroup {
   year: number | null;
   kind: string;
   tmdbId: number | null;
+  author: string | null;
+  narrator: string | null;
   genres: string[];
   count: number;
   downloading: boolean;
@@ -36,6 +40,8 @@ interface TitleGroup {
   subsReady: number;
   items: Item[];
 }
+
+const isBook = (t: TitleGroup) => t.kind === "AUDIOBOOK";
 
 const ACTIVE_ST = ["QUEUED", "SEARCHING", "DOWNLOADING", "UPLOADING"];
 
@@ -83,7 +89,8 @@ export default function LibraryPage() {
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
   const [active, setActive] = useState<TitleGroup | null>(null);
-  const [type, setType] = useState<"all" | "movie" | "tv">("all");
+  const [type, setType] = useState<"all" | "movie" | "tv" | "audiobook">("all");
+  const [siloUrl, setSiloUrl] = useState<string | null>(null);
   const [genre, setGenre] = useState("");
   const [query, setQuery] = useState("");
   const [isAdmin, setIsAdmin] = useState(false);
@@ -107,8 +114,9 @@ export default function LibraryPage() {
       titles.filter((t) => {
         if (type === "movie" && t.kind !== "MOVIE") return false;
         if (type === "tv" && t.kind !== "TV") return false;
+        if (type === "audiobook" && !isBook(t)) return false;
         if (genre && !(t.genres ?? []).includes(genre)) return false;
-        if (query.trim() && !t.title.toLowerCase().includes(query.trim().toLowerCase())) return false;
+        if (query.trim() && !`${t.title} ${t.author ?? ""}`.toLowerCase().includes(query.trim().toLowerCase())) return false;
         return true;
       }),
     [titles, type, genre, query],
@@ -120,8 +128,9 @@ export default function LibraryPage() {
     if (!silent) setLoading(true);
     setErr("");
     try {
-      const d = await jsonFetch<{ titles: TitleGroup[] }>("/api/library/titles");
+      const d = await jsonFetch<{ titles: TitleGroup[]; siloUrl: string | null }>("/api/library/titles");
       setTitles(d.titles);
+      setSiloUrl(d.siloUrl);
     } catch (e) {
       if (!silent) setErr((e as Error).message);
     } finally {
@@ -234,11 +243,15 @@ export default function LibraryPage() {
                 ["all", "All"],
                 ["movie", "Movies"],
                 ["tv", "TV"],
+                ["audiobook", "Audiobooks"],
               ] as const
             ).map(([v, label]) => (
               <button
                 key={v}
-                onClick={() => setType(v)}
+                onClick={() => {
+                  setType(v);
+                  if (v === "audiobook") setGenre(""); // books have no film genres
+                }}
                 className={`rounded-full border px-3 py-1.5 text-xs font-medium transition-colors ${
                   type === v ? "border-accent bg-accent/10 text-ink" : "border-border text-muted hover:text-ink"
                 }`}
@@ -246,7 +259,12 @@ export default function LibraryPage() {
                 {label}
               </button>
             ))}
-            {allGenres.length > 0 && (
+            {type === "audiobook" && (
+              <Link href="/audiobooks" className="inline-flex items-center gap-1 px-1 text-xs font-medium text-accent hover:underline">
+                <SearchIcon size={12} /> Find more
+              </Link>
+            )}
+            {allGenres.length > 0 && type !== "audiobook" && (
               <select
                 value={genre}
                 onChange={(e) => setGenre(e.target.value)}
@@ -274,7 +292,16 @@ export default function LibraryPage() {
 
           {shown.length === 0 ? (
             <p className="rounded-lg border border-border bg-surface p-6 text-center text-sm text-faint">
-              No titles match these filters.
+              {type === "audiobook" && !query.trim() ? (
+                <>
+                  No audiobooks yet.{" "}
+                  <Link href="/audiobooks" className="text-accent hover:underline">
+                    Find one to add
+                  </Link>
+                </>
+              ) : (
+                "No titles match these filters."
+              )}
             </p>
           ) : (
             <div className="grid grid-cols-3 gap-4 sm:grid-cols-4 md:grid-cols-6">
@@ -286,10 +313,15 @@ export default function LibraryPage() {
                       <img src={t.posterUrl} alt={t.title} className="h-full w-full object-cover" loading="lazy" />
                     ) : (
                       <div className="flex h-full items-center justify-center text-faint">
-                        {t.kind === "TV" ? <Tv size={22} /> : <Film size={22} />}
+                        {isBook(t) ? <Headphones size={22} /> : t.kind === "TV" ? <Tv size={22} /> : <Film size={22} />}
                       </div>
                     )}
-                    {t.count > 0 && (
+                    {isBook(t) && (
+                      <span className="absolute right-1 top-1 rounded-full bg-black/70 p-1 text-white" title="Audiobook">
+                        <Headphones size={11} />
+                      </span>
+                    )}
+                    {t.count > 0 && !isBook(t) && (
                       <span className="absolute right-1 top-1 rounded-full bg-black/70 px-1.5 py-0.5 text-[10px] text-white">{t.count}</span>
                     )}
                     {t.downloading && (
@@ -307,6 +339,7 @@ export default function LibraryPage() {
                     )}
                   </div>
                   <p className="mt-1.5 truncate text-xs text-ink">{t.title}</p>
+                  {t.author && <p className="truncate text-[11px] text-muted">{t.author}</p>}
                   {(t.downloading || isAdmin) && (
                     <p className="mono truncate text-[11px] text-faint">
                       {t.downloading ? "Adding to your library…" : formatBytes(t.sizeBytes)}
@@ -324,7 +357,7 @@ export default function LibraryPage() {
         <div className="sheet fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4" onClick={() => setActive(null)}>
           <div className="sheet-card max-h-[85vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-border bg-surface" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-start gap-4 border-b border-border p-5">
-              <div className="h-28 w-20 flex-none overflow-hidden rounded-lg bg-surface-2">
+              <div className={`w-20 flex-none overflow-hidden rounded-lg bg-surface-2 ${isBook(active) ? "h-20" : "h-28"}`}>
                 {active.posterUrl && (
                   // eslint-disable-next-line @next/next/no-img-element
                   <img src={active.posterUrl} alt="" className="h-full w-full object-cover" />
@@ -333,10 +366,13 @@ export default function LibraryPage() {
               <div className="min-w-0 flex-1">
                 <h2 className="text-lg font-semibold text-ink">{active.title}</h2>
                 <p className="text-xs text-muted">
-                  {active.kind === "TV" ? "TV series" : "Movie"}
+                  {isBook(active) ? `Audiobook${active.author ? ` · ${active.author}` : ""}` : active.kind === "TV" ? "TV series" : "Movie"}
                   {active.year ? ` · ${active.year}` : ""}
-                  {isAdmin ? ` · ${active.count} file${active.count === 1 ? "" : "s"} · ${formatBytes(active.sizeBytes)}` : ""}
+                  {isAdmin
+                    ? `${isBook(active) ? "" : ` · ${active.count} file${active.count === 1 ? "" : "s"}`} · ${formatBytes(active.sizeBytes)}`
+                    : ""}
                 </p>
+                {active.narrator && <p className="mt-0.5 text-xs text-faint">Read by {active.narrator}</p>}
               </div>
               <button onClick={() => setActive(null)} className="flex-none text-faint hover:text-ink">
                 <X size={18} />
@@ -353,7 +389,7 @@ export default function LibraryPage() {
                     style={{ width: `${Math.max(4, addingPct(active))}%` }}
                   />
                 </div>
-                <p className="mt-2 text-[11px] text-faint">Hang tight — it&apos;ll be ready to watch shortly.</p>
+                <p className="mt-2 text-[11px] text-faint">Hang tight — it&apos;ll be ready to {isBook(active) ? "listen to" : "watch"} shortly.</p>
               </div>
             )}
             {active.tmdbId && active.count > 0 && (
@@ -364,7 +400,22 @@ export default function LibraryPage() {
                 <p className="mt-2 text-center text-[11px] text-faint">Opens in the Jellyfin app / web player.</p>
               </div>
             )}
-            {active.count > 0 && (
+            {isBook(active) && active.count > 0 && siloUrl && (
+              <div className="border-b border-border p-4">
+                <a
+                  href={siloLink(siloUrl, active.title)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn-accent w-full"
+                >
+                  <Headphones size={15} /> Listen on Silo
+                </a>
+                <p className="mt-2 text-center text-[11px] text-faint">
+                  New books take a couple of minutes to show up there.
+                </p>
+              </div>
+            )}
+            {active.count > 0 && !isBook(active) && (
               <SubtitlesPanel
                 kind={active.kind}
                 tmdbId={active.tmdbId}
@@ -420,6 +471,7 @@ export default function LibraryPage() {
                         <p className="mono truncate text-[11px] text-faint">
                           {formatBytes(i.sizeBytes)}
                           {i.s3Key &&
+                            !isBook(active) &&
                             (i.subs
                               ? ` · subs: ${i.subs.toUpperCase()}`
                               : i.subsChecked
@@ -437,7 +489,9 @@ export default function LibraryPage() {
               </div>
             ) : active.count > 0 ? (
               <p className="p-5 text-center text-sm text-faint">
-                It&apos;s in your library — press <span className="text-ink">Play on Jellyfin</span> above to watch.
+                It&apos;s in your library — press{" "}
+                <span className="text-ink">{isBook(active) ? "Listen on Silo" : "Play on Jellyfin"}</span> above to{" "}
+                {isBook(active) ? "listen" : "watch"}.
               </p>
             ) : null}
 
@@ -505,13 +559,13 @@ export default function LibraryPage() {
                   </button>
                 )}
                 <p className="mt-2 text-[11px] text-faint">
-                  Finished watching? Removing frees shared space — you can add it again anytime.
+                  Finished {isBook(active) ? "listening" : "watching"}? Removing frees shared space — you can add it again anytime.
                 </p>
               </div>
             )}
             {isAdmin && (
               <p className="flex items-center gap-1.5 border-t border-border p-3 text-[11px] text-faint">
-                <HardDrive size={12} /> Admin: “Open” streams the raw file. Members watch on Jellyfin.
+                <HardDrive size={12} /> Admin: “Open” streams the raw file. Members {isBook(active) ? "listen on Silo" : "watch on Jellyfin"}.
               </p>
             )}
           </div>

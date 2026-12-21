@@ -45,6 +45,9 @@ interface Group {
   year: number | null;
   kind: string;
   tmdbId: number | null;
+  /** Audiobooks only. */
+  author: string | null;
+  narrator: string | null;
   genres: string[];
   count: number; // ready-to-watch files
   downloading: boolean; // any part still being added
@@ -76,7 +79,13 @@ export async function GET() {
   // (and shared files must not be size-counted twice).
   const epMaps = new Map<string, Map<string, { item: Item; ready: boolean; active: boolean }>>();
   for (const d of rows) {
-    const key = d.tmdbId ? `t${d.tmdbId}` : d.title.toLowerCase();
+    // An audiobook never shares a card with the film of the same name.
+    const key =
+      d.kind === "AUDIOBOOK"
+        ? `a${d.asin ?? d.title.toLowerCase()}`
+        : d.tmdbId
+          ? `t${d.tmdbId}`
+          : d.title.toLowerCase();
     let g = groups.get(key);
     if (!g) {
       g = {
@@ -86,6 +95,8 @@ export async function GET() {
         year: d.year,
         kind: d.kind,
         tmdbId: d.tmdbId,
+        author: d.author,
+        narrator: d.narrator,
         genres: [],
         count: 0,
         downloading: false,
@@ -160,5 +171,5 @@ export async function GET() {
     );
   }
 
-  return NextResponse.json({ titles }, { headers: { "Cache-Control": "no-store" } });
+  return NextResponse.json({ titles, siloUrl: cfg.silo.publicUrl ?? null }, { headers: { "Cache-Control": "no-store" } });
 }

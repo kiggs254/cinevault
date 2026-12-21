@@ -24,6 +24,7 @@ enum MediaKind {
   MUSIC
   SOFTWARE
   OTHER
+  AUDIOBOOK
 }
 
 /// One row per download the app tracks, from search through S3 upload.
@@ -56,6 +57,9 @@ model Download {
   error           String?        @db.Text
   qbitHash        String? // torrent hash inside qBittorrent
   tmdbId          Int? // links a release to its TMDB title (for follows + retention)
+  asin            String? // audiobooks: the Audible id, what tmdbId is for films and shows
+  author          String? // audiobooks only
+  narrator        String? // audiobooks only
   watchedAt       DateTime? // set when Jellyfin reports the media as played
   s3DeletedAt     DateTime? // set when retention removed the file from S3
   subsCheckedAt   DateTime? // last time subtitles were looked for (drives the sweep + backoff)
@@ -70,6 +74,7 @@ model Download {
   @@index([status])
   @@index([createdAt])
   @@index([tmdbId])
+  @@index([asin])
   @@index([userId])
   @@index([subsCheckedAt])
 }

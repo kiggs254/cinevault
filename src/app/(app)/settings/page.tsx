@@ -98,11 +98,12 @@ const SECTIONS: Section[] = [
   },
   {
     group: "media",
-    title: "Silo (rescan on download)",
-    desc: "When a download finishes, is removed or gets subtitles, Silo rescans just that season or movie folder, so new titles appear in seconds. Needs a Silo admin API key (sa_…). On the same Docker network use http://silo:8080.",
+    title: "Silo (audiobooks + rescan on download)",
+    desc: "When a download finishes, is removed or gets subtitles, Silo rescans just that season or movie folder, so new titles appear within a couple of minutes. Audiobooks are played there. Needs a Silo admin API key (sa_…). On the same Docker network use http://silo:8080.",
     test: "silo",
     fields: [
       { k: "siloUrl", label: "Silo URL (internal)", type: "url", placeholder: "http://silo:8080" },
+      { k: "siloPublicUrl", label: "Silo public URL (Listen links)", type: "url", placeholder: "https://silo.example.com" },
       { k: "siloApiKey", label: "Silo admin API key", type: "secret" },
       { k: "siloMediaRoot", label: "Media folder as Silo sees it", type: "text", placeholder: "/mnt/media" },
     ],

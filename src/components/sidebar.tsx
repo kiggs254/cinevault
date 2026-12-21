@@ -17,6 +17,7 @@ import {
   Send,
   BookOpen,
   Tv,
+  Headphones,
   type LucideIcon,
 } from "lucide-react";
 import { jsonFetch } from "@/lib/client";
@@ -28,6 +29,7 @@ import { NotifyToggleSidebar, NotifyToggleIcon } from "@/components/notify-toggl
 const BASE_NAV = [
   { href: "/", label: "Home", icon: Home },
   { href: "/search", label: "Search", icon: SearchIcon },
+  { href: "/audiobooks", label: "Audiobooks", icon: Headphones },
   { href: "/library", label: "Library", icon: Library },
   { href: "/discover", label: "Discover", icon: Compass },
   { href: "/chat", label: "Assistant", icon: Sparkles },

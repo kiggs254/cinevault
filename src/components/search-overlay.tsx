@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Search as SearchIcon, Loader2, ArrowLeft } from "lucide-react";
+import Link from "next/link";
+import { Search as SearchIcon, Headphones, Loader2, ArrowLeft } from "lucide-react";
 import { jsonFetch } from "@/lib/client";
 import { TitleModal, type TitleSeed } from "@/components/title-modal";
 
@@ -78,6 +79,13 @@ export function SearchOverlay({ onClose }: { onClose: () => void }) {
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
+        <Link
+          href="/audiobooks"
+          onClick={onClose}
+          className="mb-4 inline-flex items-center gap-1.5 rounded-full border border-border px-3 py-1.5 text-xs font-medium text-muted hover:border-accent hover:text-ink"
+        >
+          <Headphones size={13} /> Looking for an audiobook?
+        </Link>
         {!results ? (
           <p className="text-sm text-faint">Type a movie or show name to find and download it.</p>
         ) : results.length === 0 ? (

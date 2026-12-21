@@ -42,6 +42,7 @@ import {
   classifyUploadName,
   selectOneFilePerEpisode,
   planTvUploads,
+  deleteObject,
   type TvTarget,
 } from "../lib/storage/s3";
 import { releaseTitleMatches } from "../lib/scoring/scorer";
@@ -52,10 +53,12 @@ import {
 } from "../lib/subtitles/service";
 import { fulfilTmdbRequest, syncSeerrUsers } from "../lib/seerr/service";
 import { organize } from "../lib/llm/organizer";
+import { planAudiobookFiles, bookPrefix } from "../lib/audiobooks/release";
+import { notifySiloChanged } from "../lib/silo/scan";
 import { enrich } from "../lib/metadata/tmdb";
 import { publishProgress } from "../lib/events";
 import { logActivity } from "../lib/activity";
-import type { DownloadJobData, DownloadStatus, MediaKind } from "../lib/types";
+import type { DownloadJobData, DownloadStatus, MediaKind, OrganizeResult } from "../lib/types";
 
 /** " S02E05" / " Season 2" / "" from a download row's season/episode. */
 function epTag(season: number | null, episode: number | null): string {
@@ -373,6 +376,7 @@ async function handleStall(
       kind: dl.kind as MediaKind,
       query: dl.query,
       title: dl.title,
+      author: dl.author,
       year: dl.year,
       season: dl.season,
       episode: dl.episode,
@@ -499,6 +503,7 @@ async function streamTorboxToS3(
     bucket: string;
     keyPrefix: string;
     tv?: TvTarget;
+    audiobook?: boolean;
     onProgress: (uploaded: number, total: number) => void;
   },
 ): Promise<{ keys: string[]; bytes: number; primaryKey: string } | null> {
@@ -592,6 +597,11 @@ async function streamTorboxToS3(
       for (const d of plan.dropped) console.log(`[torbox] skipped ${d.name}: ${d.reason}`);
       accepted = plan.keep.map(({ item, name }) => ({ f: item, name }));
     }
+    if (dest.audiobook) {
+      accepted = planAudiobookFiles(
+        info.files.map((f) => ({ item: f, path: f.name || f.short_name || "", size: f.size || 0 })),
+      ).map(({ item, name }) => ({ f: item, name }));
+    }
     if (accepted.length === 0) return null; // nothing but junk — fall back to qBittorrent
     const tid = torrentId;
 
@@ -647,6 +657,11 @@ async function streamTorboxToS3(
         } catch (e) {
           console.error(`[torbox] stream→S3 failed for ${name}:`, (e as Error).message);
         }
+      }
+      // Half a book is worse than none: it would sit in Silo with chapters missing.
+      if (dest.audiobook && keys.length < accepted.length) {
+        for (const k of keys) await deleteObject(dest.s3, dest.bucket, k).catch(() => {});
+        return null; // fall back to qBittorrent
       }
       return keys.length ? { keys, bytes: total, primaryKey } : null;
     });
@@ -775,14 +790,23 @@ async function processDownload(id: string): Promise<void> {
 
   // Resolve the target S3 layout up front (metadata-only) so the TorBox path can
   // stream files straight to their final keys with no local-disk hop.
-  const organized = await organize({
-    releaseName: dl.releaseName,
-    kind: dl.kind as MediaKind,
-    title: dl.title,
-    year: dl.year,
-    season: dl.season,
-    episode: dl.episode,
-  });
+  const isBook = dl.kind === "AUDIOBOOK";
+  const organized: Omit<OrganizeResult, "kind"> & { kind: MediaKind } = isBook
+    ? {
+        // The catalogue already said exactly what this is and where it goes.
+        kind: "AUDIOBOOK",
+        cleanTitle: dl.title,
+        year: dl.year,
+        s3Prefix: dl.s3Prefix ?? bookPrefix({ title: dl.title, author: dl.author ?? "", asin: dl.asin }),
+      }
+    : await organize({
+        releaseName: dl.releaseName,
+        kind: dl.kind as Exclude<MediaKind, "AUDIOBOOK">,
+        title: dl.title,
+        year: dl.year,
+        season: dl.season,
+        episode: dl.episode,
+      });
   const keyPrefix = [cfg.s3.basePrefix, organized.s3Prefix].filter(Boolean).join("/");
   const tvSeason = organized.season ?? dl.season;
   const tvTarget: TvTarget | undefined =
@@ -806,7 +830,7 @@ async function processDownload(id: string): Promise<void> {
       id,
       { magnet: dl.magnet, infoHash: dl.infoHash, title: dl.title, season: dl.season, episode: dl.episode },
       cfg,
-      { s3, bucket: cfg.s3.bucket, keyPrefix, tv: tvTarget, onProgress: emitUpload },
+      { s3, bucket: cfg.s3.bucket, keyPrefix, tv: tvTarget, audiobook: isBook, onProgress: emitUpload },
     ).catch((e) => {
       console.error("[torbox]", (e as Error).message);
       return null;
@@ -873,18 +897,17 @@ async function processDownload(id: string): Promise<void> {
         contentPath,
         keyPrefix,
         tv: tvTarget,
+        audiobook: isBook,
         onProgress: emitUpload,
       });
     });
   }
 
   if (!uploaded || !uploaded.keys.length) throw new Error("Download produced no files");
-  const meta = await enrich(
-    cfg.tmdb.apiKey,
-    organized.kind,
-    organized.cleanTitle,
-    organized.year ?? dl.year,
-  );
+  // TMDB only knows films and shows; a book would come back as its film version.
+  const meta = isBook
+    ? null
+    : await enrich(cfg.tmdb.apiKey, organized.kind, organized.cleanTitle, organized.year ?? dl.year);
   const { primaryKey, bytes, keys } = uploaded;
 
   await prisma.download.update({
@@ -914,15 +937,16 @@ async function processDownload(id: string): Promise<void> {
   // Subtitles run on the grab pool so they never hold a transfer slot. One fetch
   // covers every member riding on this same S3 object. With automatic fetching
   // switched off, subtitles only ever arrive when someone asks for them.
-  if (cfg.subtitles.enabled && cfg.subtitles.autoNew) {
+  if (!isBook && cfg.subtitles.enabled && cfg.subtitles.autoNew) {
     await enqueueSubtitleFetch(id).catch(() => {});
   }
+  const readyLine = isBook ? "🎧 Ready to listen" : "🍿 Ready to watch";
   const seLabel =
     organized.season != null
       ? ` S${String(organized.season).padStart(2, "0")}${organized.episode != null ? `E${String(organized.episode).padStart(2, "0")}` : ""}`
       : "";
   {
-    const doneText = `🍿 Ready to watch\n${organized.cleanTitle}${seLabel}`;
+    const doneText = `${readyLine}\n${organized.cleanTitle}${seLabel}`;
     const doneOpts = {
       photo: meta?.posterUrl ?? dl.posterUrl ?? undefined,
       buttons: [{ text: "▶️ Open your library", path: "/library" }],
@@ -938,11 +962,11 @@ async function processDownload(id: string): Promise<void> {
   // Fan this ONE file out to any waiters (other members who rode along on this
   // download instead of starting their own) — they all share the same S3 object,
   // so Jellyfin holds a single copy.
-  if (dl.tmdbId) {
+  if (dl.tmdbId || dl.asin) {
     const waiters = await prisma.download.findMany({
       where: {
         id: { not: id },
-        tmdbId: dl.tmdbId,
+        ...(dl.tmdbId ? { tmdbId: dl.tmdbId } : { asin: dl.asin }),
         kind: organized.kind,
         season: organized.season ?? dl.season,
         episode: organized.episode ?? dl.episode,
@@ -975,7 +999,7 @@ async function processDownload(id: string): Promise<void> {
       });
       for (const w of waiters) {
         await publishProgress({ type: "status", downloadId: w.id, status: "COMPLETED", progress: 100 });
-        await notifyActivity(w.userId, `🍿 Ready to watch\n${organized.cleanTitle}${seLabel}`, {
+        await notifyActivity(w.userId, `${readyLine}\n${organized.cleanTitle}${seLabel}`, {
           photo: meta?.posterUrl ?? dl.posterUrl ?? undefined,
           buttons: [{ text: "▶️ Open your library", path: "/library" }],
         }).catch(() => {});
@@ -1061,12 +1085,12 @@ const worker = new Worker<DownloadJobData>(
       try {
         const f = await prisma.download.findUnique({
           where: { id: downloadId },
-          select: { tmdbId: true, kind: true, season: true, episode: true },
+          select: { tmdbId: true, asin: true, kind: true, season: true, episode: true },
         });
-        if (f?.tmdbId) {
+        if (f?.tmdbId || f?.asin) {
           await prisma.download.deleteMany({
             where: {
-              tmdbId: f.tmdbId,
+              ...(f.tmdbId ? { tmdbId: f.tmdbId } : { asin: f.asin }),
               kind: f.kind,
               season: f.season,
               episode: f.episode,
@@ -1143,6 +1167,17 @@ const grabWorker = new Worker<DownloadJobData>(
         console.log(`[grab] tmdb-request ${r.mediaType} ${r.title} (seerr #${r.seerrRequestId ?? "-"}) handled`);
       } catch (e) {
         console.error(`[grab] tmdb-request ${r.title} failed:`, (e as Error).message);
+      }
+      return;
+    }
+    // Rescan changed folders in Silo. Errors go to BullMQ, which retries.
+    if (job.name === "silo-scan" && job.data.siloKeys?.length) {
+      const cfg = await getConfig();
+      try {
+        await notifySiloChanged(cfg.silo, job.data.siloKeys, cfg.s3.basePrefix);
+      } catch (e) {
+        console.error("[silo]", (e as Error).message);
+        throw e;
       }
       return;
     }

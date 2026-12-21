@@ -15,6 +15,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import type { ResolvedConfig } from "../config";
 import { releaseTitleMatches } from "../scoring/scorer";
+import { isAudioKey, planAudiobookFiles } from "../audiobooks/release";
 
 export type S3Config = ResolvedConfig["s3"];
 
@@ -51,6 +52,11 @@ const MIME: Record<string, string> = {
   ".mp3": "audio/mpeg",
   ".flac": "audio/flac",
   ".m4a": "audio/mp4",
+  ".m4b": "audio/mp4",
+  ".ogg": "audio/ogg",
+  ".opus": "audio/ogg",
+  ".aac": "audio/aac",
+  ".wav": "audio/wav",
   ".srt": "application/x-subrip",
   ".vtt": "text/vtt",
   ".ass": "text/x-ssa",
@@ -105,6 +111,8 @@ export async function uploadContent(opts: {
   keyPrefix: string;
   /** TV: drop other seasons/shows and give every episode an SxxEyy name. */
   tv?: TvTarget;
+  /** Audiobook: keep the audio (not video) and lay it out as one book. */
+  audiobook?: boolean;
   onProgress?: (uploadedBytes: number, totalBytes: number) => void;
 }): Promise<{ keys: string[]; bytes: number; primaryKey: string }> {
   const files = await collectFiles(opts.contentPath);
@@ -124,6 +132,11 @@ export async function uploadContent(opts: {
     for (const d of plan.dropped) console.log(`[upload] skipped ${d.name}: ${d.reason}`);
     uploadable = plan.keep.map(({ item, name }) => ({ f: item, name }));
   }
+  if (opts.audiobook) {
+    uploadable = planAudiobookFiles(files.map((f) => ({ item: f, path: f.rel, size: f.size }))).map(
+      ({ item, name }) => ({ f: item, name }),
+    );
+  }
   const uploadTotal = uploadable.reduce((a, x) => a + x.f.size, 0);
 
   let doneBytes = 0;
@@ -134,8 +147,9 @@ export async function uploadContent(opts: {
   for (const { f, name } of uploadable) {
     const seg = f.rel.split("/");
     seg[seg.length - 1] = name;
-    // A TV season folder holds its episodes directly; other kinds keep the layout.
-    const key = opts.tv ? `${prefix}/${name}` : `${prefix}/${seg.join("/")}`;
+    // A TV season folder holds its episodes directly, and an audiobook's plan
+    // already names the folder; other kinds keep the layout.
+    const key = opts.tv || opts.audiobook ? `${prefix}/${name}` : `${prefix}/${seg.join("/")}`;
     let fileLoaded = 0;
     const upload = new Upload({
       client: opts.s3,
@@ -575,7 +589,8 @@ export function classifyStoredFile(
   sizeBytes: number,
 ): "keep" | "delete" | { rename: string } {
   const base = name.trim();
-  if (SUBTITLE_EXT.test(base)) return "keep";
+  // Audiobook chapters are small and are not video; neither makes them junk.
+  if (SUBTITLE_EXT.test(base) || isAudioKey(base)) return "keep";
   if (VIDEO_EXT.test(base)) return sizeBytes < MIN_VIDEO_BYTES ? "delete" : "keep";
   if (JUNK_EXT.test(base)) return "delete";
   return sizeBytes >= MIN_VIDEO_BYTES ? { rename: mediaSafeName(base) } : "delete";

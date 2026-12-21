@@ -4,7 +4,8 @@ import { cleanReleaseName, sanitizePrefix } from "../util";
 
 export interface OrganizeInput {
   releaseName: string;
-  kind?: MediaKind;
+  /** Audiobooks never come here: their folder is known from the catalogue. */
+  kind?: Exclude<MediaKind, "AUDIOBOOK">;
   title?: string | null;
   year?: number | null;
   season?: number | null;
@@ -13,7 +14,7 @@ export interface OrganizeInput {
 
 /** Deterministic fallback used when AI is unavailable or returns junk. */
 export function deterministicOrganize(input: OrganizeInput): OrganizeResult {
-  const kind: MediaKind = input.kind ?? "OTHER";
+  const kind = input.kind ?? "OTHER";
   const clean = (input.title && input.title.trim()) || cleanReleaseName(input.releaseName);
   let prefix: string;
   switch (kind) {

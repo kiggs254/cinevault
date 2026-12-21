@@ -108,6 +108,23 @@ export async function enqueueTmdbRequest(data: TmdbRequestData): Promise<void> {
   );
 }
 
+/**
+ * How long to wait before asking Silo to look at a changed folder. It reads
+ * storage through a mount that caches folder listings for 60 seconds, so asking
+ * right after an upload finds the old listing: a new movie's folder "doesn't
+ * exist" (Silo answers 400) and a new episode isn't there yet.
+ */
+export const SILO_SCAN_DELAY_MS = 75_000;
+
+/** Ask Silo to rescan what changed, once the change is visible to it. */
+export async function enqueueSiloScan(keys: string[]): Promise<void> {
+  await grabQueue().add(
+    "silo-scan",
+    { downloadId: "", siloKeys: keys },
+    { delay: SILO_SCAN_DELAY_MS, attempts: 3, backoff: { type: "fixed", delay: 60_000 }, removeOnComplete: true, removeOnFail: 50 },
+  );
+}
+
 /** Trigger any named maintenance job once (optionally after a delay). */
 export async function enqueueJob(
   name:

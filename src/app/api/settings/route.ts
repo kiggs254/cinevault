@@ -30,7 +30,7 @@ const ALLOWED_SETTINGS = new Set([
   "subtitlesEnabled", "subtitlesAutoNew", "subtitlesAutoSweep",
   "subtitleLanguages", "subtitlesHearingImpaired", "opensubtitlesUsername",
   "seerrUrl",
-  "siloUrl", "siloMediaRoot",
+  "siloUrl", "siloPublicUrl", "siloMediaRoot",
 ]);
 const ALLOWED_SECRETS = new Set([
   "moonshotApiKey", "mimoApiKey", "qbitPassword", "prowlarrApiKey", "s3SecretAccessKey", "tmdbApiKey",

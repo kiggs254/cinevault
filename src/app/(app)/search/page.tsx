@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Search as SearchIcon, Loader2 } from "lucide-react";
+import Link from "next/link";
+import { Headphones, Search as SearchIcon, Loader2 } from "lucide-react";
 import { jsonFetch } from "@/lib/client";
 import { TitleModal, type TitleSeed } from "@/components/title-modal";
 import { BrowseRows, Poster, type TmdbItem } from "@/components/browse-rows";
@@ -66,6 +67,12 @@ export default function SearchPage() {
         </div>
       )}
       <div className="mb-8 max-w-2xl">
+        <Link
+          href="/audiobooks"
+          className="mb-3 inline-flex items-center gap-1.5 rounded-full border border-border px-3 py-1.5 text-xs font-medium text-muted transition-colors hover:border-accent hover:text-ink"
+        >
+          <Headphones size={13} /> Looking for an audiobook?
+        </Link>
         <div className="relative">
           <SearchIcon size={16} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-faint" />
           <input

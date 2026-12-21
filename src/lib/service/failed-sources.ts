@@ -7,13 +7,16 @@ export function normRelease(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "");
 }
 
+/** What a download is of: a TMDB id, or an audiobook's Audible id. */
+type TitleId = number | string | null | undefined;
+
 function keyOf(
-  tmdbId: number | null | undefined,
+  titleId: TitleId,
   season: number | null | undefined,
   episode: number | null | undefined,
 ): string | null {
-  if (!tmdbId) return null;
-  return `moviehub:failed:${tmdbId}:${season ?? "m"}:${episode ?? "m"}`;
+  if (!titleId) return null;
+  return `moviehub:failed:${titleId}:${season ?? "m"}:${episode ?? "m"}`;
 }
 
 export interface FailedSet {
@@ -27,12 +30,12 @@ export interface FailedSet {
  * the download row is deleted. Best-effort; keyed in Redis with a 30-day TTL.
  */
 export async function recordFailedSources(
-  tmdbId: number | null | undefined,
+  titleId: TitleId,
   season: number | null | undefined,
   episode: number | null | undefined,
   entries: { releaseName?: string | null; infoHash?: string | null }[],
 ): Promise<void> {
-  const key = keyOf(tmdbId, season, episode);
+  const key = keyOf(titleId, season, episode);
   if (!key) return;
   const members: string[] = [];
   for (const e of entries) {
@@ -51,13 +54,13 @@ export async function recordFailedSources(
 
 /** Sources already known to have failed for this title/episode. */
 export async function failedSourcesFor(
-  tmdbId: number | null | undefined,
+  titleId: TitleId,
   season: number | null | undefined,
   episode: number | null | undefined,
 ): Promise<FailedSet> {
   const names = new Set<string>();
   const hashes = new Set<string>();
-  const key = keyOf(tmdbId, season, episode);
+  const key = keyOf(titleId, season, episode);
   if (!key) return { names, hashes };
   try {
     for (const m of await getRedisPub().smembers(key)) {
@@ -72,11 +75,11 @@ export async function failedSourcesFor(
 
 /** Forget a title/episode's failed-source history (for a full retry-everything reset). */
 export async function clearFailedSources(
-  tmdbId: number | null | undefined,
+  titleId: TitleId,
   season: number | null | undefined,
   episode: number | null | undefined,
 ): Promise<void> {
-  const key = keyOf(tmdbId, season, episode);
+  const key = keyOf(titleId, season, episode);
   if (!key) return;
   try {
     await getRedisPub().del(key);

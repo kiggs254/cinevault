@@ -2,7 +2,8 @@ import type { ResolvedConfig } from "../config";
 
 /**
  * Tell a Silo media server which folders changed, so new downloads (and
- * removals) show up there in seconds instead of at its next scheduled scan.
+ * removals) show up there in a minute or two instead of at its next scheduled
+ * scan. Runs from the delayed "silo-scan" job, never straight after an upload.
  * The Silo counterpart of Jellyfin's notifyMediaChanged.
  *
  * Uses Silo's scan API (POST /api/v2/scan with an admin `sa_` API key). Each
@@ -19,18 +20,23 @@ export async function notifySiloChanged(cfg: SiloConfig, keys: string[], basePre
   const base = basePrefix.replace(/^\/+|\/+$/g, "");
   const root = cfg.mediaRoot.replace(/\/+$/, "");
   const folders = new Map<string, string>(); // folder → one file in it
+  const failed: string[] = [];
   for (const key of keys) {
     const rel = base && key.startsWith(`${base}/`) ? key.slice(base.length + 1) : key;
     const cut = rel.lastIndexOf("/");
     if (cut <= 0) continue;
-    const folder = `${root}/${rel.slice(0, cut)}`;
+    // An audiobook's "Disc 02" is part of the book in the folder above it.
+    const folder = `${root}/${rel.slice(0, cut).replace(/\/Disc \d+$/, "")}`;
     if (!folders.has(folder)) folders.set(folder, `${root}/${rel}`);
   }
   for (const [folder, file] of folders) {
     const res = await scan(cfg, folder);
     // 400: the folder no longer exists. Reconcile the single file instead.
-    if (res === 400) await scan(cfg, file);
+    const last = res === 400 ? await scan(cfg, file) : res;
+    if (last < 200 || last >= 300) failed.push(folder);
   }
+  // Say so and let the job retry: a refused scan used to vanish without a trace.
+  if (failed.length) throw new Error(`Silo didn't accept a rescan of: ${failed.join("; ")}`);
 }
 
 async function scan(cfg: SiloConfig, path: string): Promise<number> {

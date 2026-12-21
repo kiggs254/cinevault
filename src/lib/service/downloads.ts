@@ -28,12 +28,14 @@ import { publishProgress } from "../events";
 import { logActivity } from "../activity";
 import { toDTO } from "../serialize";
 import { cleanReleaseName } from "../util";
+import { pickAudiobookRelease, type BookRef } from "../audiobooks/release";
 import type {
   DownloadDTO,
   MediaKind,
   PlannedQuery,
   RankDecision,
   ScoredResult,
+  TorrentResult,
   EpisodeGrabData,
 } from "../types";
 
@@ -100,6 +102,11 @@ export interface CreateDownloadInput {
   posterUrl?: string | null;
   overview?: string | null;
   userId?: string | null; // owning member
+  // Audiobooks only.
+  asin?: string | null;
+  author?: string | null;
+  narrator?: string | null;
+  s3Prefix?: string | null; // the folder is known up front (author/series/title)
 }
 
 // Cache TMDB poster/overview by title so per-episode grabs don't each re-fetch.
@@ -240,6 +247,10 @@ export async function createDownload(input: CreateDownloadInput): Promise<Downlo
       season: input.season ?? null,
       episode: input.episode ?? null,
       tmdbId: input.tmdbId ?? null,
+      asin: input.asin ?? null,
+      author: input.author ?? null,
+      narrator: input.narrator ?? null,
+      s3Prefix: input.s3Prefix ?? null,
       userId: input.userId ?? null,
       posterUrl,
       overview,
@@ -423,17 +434,24 @@ const airedTs = (e: Pick<TmdbEpisode, "airDate">): number =>
  * than downloading it again. Returns the (existing or cloned) row, or null if
  * nothing to clone. Also returns the requester's own row if they already have one.
  */
-async function cloneCompletedTwin(
+export async function cloneCompletedTwin(
   userId: string | null | undefined,
-  sel: { tmdbId?: number | null; kind: MediaKind; season?: number | null; episode?: number | null },
+  sel: {
+    tmdbId?: number | null;
+    asin?: string | null; // audiobooks
+    kind: MediaKind;
+    season?: number | null;
+    episode?: number | null;
+  },
 ): Promise<DownloadDTO | null> {
-  if (!userId || !sel.tmdbId) return null;
+  if (!userId || !(sel.tmdbId || sel.asin)) return null;
+  const same = sel.tmdbId ? { tmdbId: sel.tmdbId } : { asin: sel.asin };
   const season = sel.season ?? null;
   const episode = sel.episode ?? null;
   const mine = await prisma.download.findFirst({
     where: {
       userId,
-      tmdbId: sel.tmdbId,
+      ...same,
       season,
       episode,
       s3DeletedAt: null, // a purged copy shouldn't count as owned → let it re-download
@@ -445,7 +463,7 @@ async function cloneCompletedTwin(
   const twin = await prisma.download.findFirst({
     where: {
       status: "COMPLETED",
-      tmdbId: sel.tmdbId,
+      ...same,
       season,
       episode,
       s3Key: { not: null },
@@ -463,7 +481,7 @@ async function cloneCompletedTwin(
   // download completes — see the fan-out in the worker's completion handler.
   const active = await prisma.download.findFirst({
     where: {
-      tmdbId: sel.tmdbId,
+      ...same,
       season,
       episode,
       kind: sel.kind,
@@ -484,6 +502,9 @@ async function cloneCompletedTwin(
         season: active.season,
         episode: active.episode,
         tmdbId: active.tmdbId,
+        asin: active.asin,
+        author: active.author,
+        narrator: active.narrator,
         userId,
         posterUrl: active.posterUrl,
         overview: active.overview,
@@ -509,6 +530,9 @@ async function cloneAsOwned(row: Download, userId: string): Promise<Download> {
       season: row.season,
       episode: row.episode,
       tmdbId: row.tmdbId,
+      asin: row.asin,
+      author: row.author,
+      narrator: row.narrator,
       userId,
       posterUrl: row.posterUrl,
       overview: row.overview,
@@ -886,17 +910,17 @@ export async function retryDownload(id: string): Promise<DownloadDTO | null> {
   return toDTO(updated);
 }
 
-/** Delete this download's own archived object(s) from S3 (best-effort). */
-async function deleteDownloadObjects(row: Download, cfg: ResolvedConfig): Promise<void> {
+/** Delete this download's own archived object(s) from S3 (best-effort). Returns the keys removed. */
+async function deleteDownloadObjects(row: Download, cfg: ResolvedConfig): Promise<string[]> {
   const bucket = row.s3Bucket ?? cfg.s3.bucket;
-  if (!bucket || !cfg.s3.endpoint || !cfg.s3.accessKeyId) return;
+  if (!bucket || !cfg.s3.endpoint || !cfg.s3.accessKeyId) return [];
   // Shared files, personal libraries: if another member's (non-deleted) row points
   // at the same file, keep the object — just drop this member's row.
   if (row.s3Key) {
     const shared = await prisma.download.count({
       where: { id: { not: row.id }, s3DeletedAt: null, s3Key: row.s3Key },
     });
-    if (shared > 0) return;
+    if (shared > 0) return [];
   }
   // Prefer the exact keys uploaded for this download (a pack has several); fall
   // back to the single primary key. Never delete by shared folder prefix — that
@@ -909,11 +933,12 @@ async function deleteDownloadObjects(row: Download, cfg: ResolvedConfig): Promis
     ? meta.s3Keys.filter((k): k is string => typeof k === "string")
     : [];
   const targets = stored.length ? stored : row.s3Key ? [row.s3Key] : [];
-  if (targets.length === 0) return;
+  if (targets.length === 0) return [];
   const s3 = makeS3(cfg.s3);
   for (const key of targets) {
     await deleteObject(s3, bucket, key).catch(() => {});
   }
+  return targets;
 }
 
 export async function removeDownload(id: string): Promise<void> {
@@ -923,7 +948,7 @@ export async function removeDownload(id: string): Promise<void> {
   // Removing a download that never finished → remember its source(s) as bad so a
   // fresh re-grab won't pick the same dead release again.
   if (row.status !== "COMPLETED") {
-    await recordFailedSources(row.tmdbId, row.season, row.episode, failureEntries(row));
+    await recordFailedSources(row.tmdbId ?? row.asin, row.season, row.episode, failureEntries(row));
   }
   if (row.qbitHash) {
     try {
@@ -933,9 +958,11 @@ export async function removeDownload(id: string): Promise<void> {
       /* ignore qBittorrent errors during delete */
     }
   }
-  await deleteDownloadObjects(row, cfg).catch(() => {});
+  const gone = await deleteDownloadObjects(row, cfg).catch(() => [] as string[]);
   await prisma.download.delete({ where: { id } });
   await publishProgress({ type: "deleted", downloadId: id });
+  // So the title leaves Jellyfin and Silo now, not at their next full scan.
+  if (row.status === "COMPLETED") void notifyLibraries(cfg, gone).catch(() => {});
 }
 
 /**
@@ -1048,7 +1075,7 @@ function failureEntries(row: Download): { releaseName?: string | null; infoHash?
 export async function recordDownloadFailure(id: string): Promise<void> {
   const row = await prisma.download.findUnique({ where: { id } });
   if (!row) return;
-  await recordFailedSources(row.tmdbId, row.season, row.episode, failureEntries(row));
+  await recordFailedSources(row.tmdbId ?? row.asin, row.season, row.episode, failureEntries(row));
 }
 
 /**
@@ -1063,8 +1090,8 @@ export async function resourceDownload(id: string): Promise<{ ok: boolean; messa
   if (!cfg.prowlarr.url || !cfg.prowlarr.apiKey) return { ok: false, message: "Prowlarr not configured" };
 
   // The current source is the problem — remember it as bad and exclude it + history.
-  await recordFailedSources(dl.tmdbId, dl.season, dl.episode, failureEntries(dl));
-  const failed = await failedSourcesFor(dl.tmdbId, dl.season, dl.episode);
+  await recordFailedSources(dl.tmdbId ?? dl.asin, dl.season, dl.episode, failureEntries(dl));
+  const failed = await failedSourcesFor(dl.tmdbId ?? dl.asin, dl.season, dl.episode);
   const triedH = new Set<string>([
     ...[...triedHashesFromMeta(dl.metadata), dl.infoHash].filter((h): h is string => !!h).map((h) => h.toLowerCase()),
     ...failed.hashes,
@@ -1089,7 +1116,10 @@ export async function resourceDownload(id: string): Promise<{ ok: boolean; messa
     (r) => !triedH.has((r.infoHash ?? "").toLowerCase()) && !triedN.has(normRelease(r.title)),
   );
   const floorGB = isEp ? 0.05 : dl.season != null ? 0.3 : 0.2;
-  const best = pickAutoRelease(fresh, { minSeeders: cfg.prefs.minSeeders, floorGB });
+  const best =
+    dl.kind === "AUDIOBOOK"
+      ? pickAudiobookRelease(fresh, bookRefOf(dl))
+      : pickAutoRelease(fresh, { minSeeders: cfg.prefs.minSeeders, floorGB });
   if (!best) return { ok: false, message: "No other source available right now" };
 
   if (dl.qbitHash && cfg.qbit.url) {
@@ -1280,6 +1310,11 @@ export async function recoverStuckDownloads(
   return { requeued: stuck.length };
 }
 
+/** The book a stored audiobook row is of, for matching releases against it. */
+function bookRefOf(dl: { title: string; author?: string | null }): BookRef {
+  return { title: dl.title, author: dl.author ?? "" };
+}
+
 /** Fake-file floor (GB) by download kind — episodes are small, packs large. */
 function floorForDownload(dl: { kind: MediaKind; season: number | null; episode: number | null }): number {
   if (dl.kind === "TV") return dl.episode != null ? 0.05 : 0.3;
@@ -1319,13 +1354,14 @@ export async function reSource(
     kind: MediaKind;
     query: string | null;
     title: string;
+    author?: string | null;
     year: number | null;
     season: number | null;
     episode: number | null;
     infoHash: string | null;
   },
   triedInfoHashes: string[],
-): Promise<ScoredResult | null> {
+): Promise<TorrentResult | null> {
   const cfg = await getConfig();
   if (!cfg.prowlarr.url || !cfg.prowlarr.apiKey) return null;
   const prowlarr = new ProwlarrClient(cfg.prowlarr);
@@ -1342,6 +1378,7 @@ export async function reSource(
     return !h || !exclude.has(h);
   });
   // Keep only releases that match what this download actually is.
+  if (dl.kind === "AUDIOBOOK") return pickAudiobookRelease(pool, bookRefOf(dl));
   if (dl.kind === "TV" && dl.season != null && dl.episode != null) {
     pool = pool.filter(
       (r) => isEpisodeMatch(r.title, dl.season!, dl.episode!) && releaseTitleMatches(r.title, dl.title),

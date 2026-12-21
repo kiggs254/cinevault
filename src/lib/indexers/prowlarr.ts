@@ -126,6 +126,8 @@ export function categoriesForKind(kind: MediaKind): number[] {
       return [5000];
     case "MUSIC":
       return [3000];
+    case "AUDIOBOOK":
+      return [3030];
     case "SOFTWARE":
       return [4000];
     default:

@@ -24,6 +24,8 @@ export function toDTO(d: Download): DownloadDTO {
     s3Key: d.s3Key,
     posterUrl: d.posterUrl,
     overview: d.overview,
+    asin: d.asin,
+    author: d.author,
     error: d.error,
     createdAt: d.createdAt.toISOString(),
     updatedAt: d.updatedAt.toISOString(),

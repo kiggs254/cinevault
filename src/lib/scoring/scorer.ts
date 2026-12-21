@@ -1,4 +1,4 @@
-import type { ParsedRelease, ScoredResult, TorrentResult } from "../types";
+import type { MediaKind, ParsedRelease, ScoredResult, TorrentResult } from "../types";
 
 const GB = 1024 * 1024 * 1024;
 
@@ -199,7 +199,7 @@ export interface ScorePrefs {
   preferredQuality: string; // "2160p" | "1080p" | "720p" | "480p" | "any"
   minSeeders: number;
   maxSizeGB: number;
-  kind: "MOVIE" | "TV" | "MUSIC" | "SOFTWARE" | "OTHER";
+  kind: MediaKind;
 }
 
 /** Score a single result. Higher is better. Includes human-readable reasons. */

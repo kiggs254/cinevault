@@ -6,7 +6,7 @@ const isDev = process.env.NODE_ENV !== "production";
 // Production stays locked down (no eval, no ws).
 const csp = [
   "default-src 'self'",
-  "img-src 'self' https://image.tmdb.org data: blob:",
+  "img-src 'self' https://image.tmdb.org https://m.media-amazon.com data: blob:",
   `script-src 'self' 'unsafe-inline'${isDev ? " 'unsafe-eval'" : ""}`,
   "style-src 'self' 'unsafe-inline'",
   `connect-src 'self'${isDev ? " ws: wss:" : ""}`,

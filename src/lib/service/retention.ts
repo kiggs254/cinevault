@@ -169,7 +169,15 @@ export async function runRetention(): Promise<{ deleted: number }> {
   if (cfg.retention.autoDeleteIdle) {
     const idleCutoff = new Date(Date.now() - cfg.retention.idleDays * DAY);
     const candidates = await prisma.download.findMany({
-      where: { status: "COMPLETED", s3Key: { not: null }, s3DeletedAt: null, completedAt: { lte: idleCutoff } },
+      where: {
+        status: "COMPLETED",
+        s3Key: { not: null },
+        s3DeletedAt: null,
+        completedAt: { lte: idleCutoff },
+        // "Nobody watched it" comes from Jellyfin, which never sees anyone listen
+        // to an audiobook, so to this sweep every book would look abandoned.
+        kind: { not: "AUDIOBOOK" },
+      },
       select: { id: true, s3Key: true, title: true, kind: true, tmdbId: true, season: true, metadata: true },
     });
     for (const r of candidates) {
@@ -226,9 +234,10 @@ export async function runRetention(): Promise<{ deleted: number }> {
     for (const f of files.values()) usage += f.size;
     if (usage >= cap) {
       const isProtected = (f: FileInfo) =>
-        f.tmdbId != null &&
-        ((f.kind === "MOVIE" && signals.movies.has(f.tmdbId)) ||
-          (f.kind === "TV" && f.season != null && signals.seasons.has(`${f.tmdbId}:${f.season}`)));
+        f.kind === "AUDIOBOOK" || // listening is invisible here (see pass 1)
+        (f.tmdbId != null &&
+          ((f.kind === "MOVIE" && signals.movies.has(f.tmdbId)) ||
+            (f.kind === "TV" && f.season != null && signals.seasons.has(`${f.tmdbId}:${f.season}`))));
       const evictable = [...files.values()]
         .filter((f) => !isProtected(f))
         .sort((a, b) => Number(b.watched) - Number(a.watched) || a.lastTouch - b.lastTouch);
